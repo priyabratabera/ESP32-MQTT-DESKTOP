@@ -9,15 +9,23 @@
     "lint": "next lint"
   },
   "dependencies": {
+    "@hookform/resolvers": "^3.10.0",
+    "@tanstack/react-query": "^5.108.4",
     "clsx": "^2.1.1",
     "d3-geo": "^3.1.2",
+    "date-fns": "^4.4.0",
+    "echarts": "^5.6.0",
     "lucide-react": "^0.460.0",
     "next": "^15.1.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
+    "react-hook-form": "^7.92.0",
     "recharts": "^2.15.0",
+    "socket.io-client": "^4.8.4",
     "topojson-client": "^3.1.0",
-    "world-atlas": "^2.0.2"
+    "world-atlas": "^2.0.2",
+    "zod": "^3.25.76",
+    "zustand": "^5.1.0"
   },
   "devDependencies": {
     "@types/d3-geo": "^3.1.1",

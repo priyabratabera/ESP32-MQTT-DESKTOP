@@ -4,14 +4,19 @@ import clsx from 'clsx';
 import {
   Activity, CircleSlash, Cpu, Droplets, Gauge, Lightbulb, MapPin, Network, Power, Radio, Server, Terminal, Thermometer, Wifi,
 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import Link from 'next/link';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ArcGauge, Bars, CopyText, CountryGlobe, Esp32Board, LedBulb, PowerControl, Sparkline, Toggle, ago, useNow,
 } from '@/components/device/parts';
-import { PageHeader } from '@/components/ui/primitives';
+import { NeonBarGauge, RealtimeChart } from '@/components/device/classic';
+import IdMismatch from '@/components/setup/IdMismatch';
+import { PageHeader, Segmented } from '@/components/ui/primitives';
+import { api } from '@/lib/api';
 import {
-  LEDS, STALE_AFTER_MS, comfortFromDewPoint, deviceFeed, dewPoint, heatIndex, signalQuality, useDeviceFeed,
-  type BrokerState, type DeviceState, type LogEntry,
+  LEDS, STALE_AFTER_MS, brokerSummary, comfortFromDewPoint, deviceFeed, dewPoint, heatIndex, linkFor, signalQuality, useDeviceFeed,
+  type BrokerState, type DeviceState, type LinkState, type LogEntry,
 } from '@/lib/device-feed';
 
 /* ------------------------------------------------------------------ */
@@ -38,6 +43,15 @@ function Pill({ tone, children, pulse }: { tone: Tone; children: React.ReactNode
   );
 }
 
+const LINK: Record<LinkState, { label: string; tone: Tone }> = {
+  connecting: { label: 'Connecting', tone: 'warn' },
+  connected: { label: 'Connected', tone: 'good' },
+  reconnecting: { label: 'Reconnecting', tone: 'warn' },
+  disconnected: { label: 'Disconnected', tone: 'bad' },
+  error: { label: 'Error', tone: 'bad' },
+  disabled: { label: 'Disabled', tone: 'muted' },
+};
+
 const BROKER: Record<BrokerState, { label: string; tone: Tone }> = {
   not_configured: { label: 'MQTT not connected', tone: 'muted' },
   connecting: { label: 'Connecting to MQTT…', tone: 'warn' },
@@ -58,6 +72,13 @@ function statusTone(status?: string): Tone {
   return 'info';
 }
 
+type View = 'cards' | 'classic';
+const VIEW_KEY = 'so.liveView';
+const DECIMALS = 3;
+
+interface DeviceRecord { id: string; hardwareId: string; name: string; latitude: number | null; longitude: number | null }
+interface ReadingRow { temperature: number | null; humidity: number | null; recordedAt: string }
+
 function stats(values: number[]) {
   if (!values.length) return null;
   return { min: Math.min(...values), max: Math.max(...values), avg: values.reduce((a, b) => a + b, 0) / values.length };
@@ -69,14 +90,62 @@ export default function LiveDevicePage() {
   const feed = useDeviceFeed();
   const now = useNow();
   const [selected, setSelected] = useState<string | null>(null);
-  const id = selected && feed.devices[selected] ? selected : feed.order[0];
+  // configured devices first, then any other device_id seen on a wildcard topic
+  const ids = useMemo(() => {
+    const configured = Object.values(feed.links).map((l) => l.deviceId);
+    return [...new Set([...configured, ...feed.order])];
+  }, [feed.links, feed.order]);
+  // default: first configured device that has data, else the first configured one
+  const id = selected && ids.includes(selected) ? selected : (ids.find((x) => feed.devices[x] && Object.values(feed.links).some((l) => l.deviceId === x)) ?? ids[0]);
   const d = id ? feed.devices[id] : undefined;
+  const link = linkFor(feed, id);
+
+  // Dashboard layout: remembered per browser.
+  const [view, setView] = useState<View>('cards');
+  useEffect(() => {
+    try {
+      const v = localStorage.getItem(VIEW_KEY);
+      if (v === 'cards' || v === 'classic') setView(v);
+    } catch {
+      /* storage unavailable */
+    }
+  }, []);
+  const changeView = (v: View) => {
+    setView(v);
+    try {
+      localStorage.setItem(VIEW_KEY, v);
+    } catch {
+      /* ignore */
+    }
+  };
+
+  // Registered device record: display name + coordinates resolved by the API.
+  const devices = useQuery({ queryKey: ['devices'], queryFn: () => api<DeviceRecord[]>('devices'), refetchInterval: 60_000 });
+  const record = devices.data?.find((x) => x.hardwareId === id);
+  const marker = record?.latitude != null && record?.longitude != null ? { lat: record.latitude, lon: record.longitude } : undefined;
+
+  // Pre-fill trends with the last readings stored in PostgreSQL so charts aren't empty after a refresh.
+  const recent = useQuery({
+    queryKey: ['recent-readings', record?.id],
+    enabled: !!record?.id,
+    staleTime: Infinity,
+    queryFn: () => api<ReadingRow[]>(`telemetry/latest?limit=200&deviceId=${record!.id}`),
+  });
+  useEffect(() => {
+    if (!id || !recent.data) return;
+    deviceFeed.seedHistory(
+      id,
+      recent.data.map((r) => ({ t: Date.parse(r.recordedAt), temperature: r.temperature ?? undefined, humidity: r.humidity ?? undefined })),
+    );
+  }, [id, recent.data]);
   const t = d?.telemetry;
   const loc = t?.location;
   const tele = telemetryState(d, now);
-  const broker = BROKER[feed.broker];
+  const broker = BROKER[brokerSummary(feed)];
+  const linkView = link ? LINK[link.state] : { label: 'Not configured', tone: 'muted' as Tone };
   const live = tele.tone === 'good';
-  const controlsDisabled = !feed.commandsEnabled || !d;
+  const canCommand = !!link?.canCommand;
+  const controlsDisabled = !canCommand || !d;
 
   const tempStats = useMemo(() => stats(d?.history.flatMap((s) => (typeof s.temperature === 'number' ? [s.temperature] : [])) ?? []), [d?.history]);
   const humStats = useMemo(() => stats(d?.history.flatMap((s) => (typeof s.humidity === 'number' ? [s.humidity] : [])) ?? []), [d?.history]);
@@ -92,21 +161,60 @@ export default function LiveDevicePage() {
     <div className="space-y-6">
       <PageHeader
         title="Live device"
-        subtitle={d ? `Streaming ${d.deviceId} over MQTT · updates as messages arrive` : 'Real-time view of your ESP32 over MQTT'}
+        subtitle={id ? `Streaming ${id} over MQTT · updates as messages arrive` : 'Real-time view of your ESP32 over MQTT'}
         actions={
           <>
-            {feed.order.length > 1 && (
+            {ids.length > 1 && (
               <select className="input h-9 w-auto py-0 text-[13px]" value={id} onChange={(e) => setSelected(e.target.value)} aria-label="Device">
-                {feed.order.map((o) => (
+                {ids.map((o) => (
                   <option key={o}>{o}</option>
                 ))}
               </select>
             )}
-            <Pill tone={broker.tone} pulse={feed.broker === 'connected' || feed.broker === 'connecting'}>{broker.label}</Pill>
+            <Segmented
+              label="Dashboard view"
+              value={view}
+              onChange={changeView}
+              options={[{ value: 'cards', label: 'Cards' }, { value: 'classic', label: 'Classic' }] as const}
+            />
+            <Pill tone={broker.tone} pulse={broker.tone === 'good' || broker.tone === 'warn'}>{broker.label}</Pill>
           </>
         }
       />
 
+      {Object.values(feed.links).map((l) => (
+        <IdMismatch key={l.connectionId} link={l} />
+      ))}
+
+      {view === 'classic' ? (
+        <>
+          {/* compact device strip */}
+          <div className="card flex flex-wrap items-center gap-x-6 gap-y-2 px-5 py-3 text-sm">
+            <span className="font-mono text-base font-semibold text-white">{id ?? 'No device yet'}</span>
+            {d?.sensorType && <span className="chip bg-accent-500/10 text-accent-300 ring-accent-400/30">{d.sensorType}</span>}
+            <Pill tone={statusTone(d?.status)} pulse={statusTone(d?.status) === 'good'}>{d?.status ?? 'No status yet'}</Pill>
+            <span className="flex items-center gap-1.5 text-slate-400"><MapPin className="h-3.5 w-3.5" />{loc?.city ? [loc.city, loc.country].filter(Boolean).join(', ') : '—'}</span>
+            <span className="text-slate-400">Last message <span className="text-slate-200">{ago(Math.max(d?.telemetryAt ?? 0, d?.statusAt ?? 0) || undefined, now)}</span></span>
+            <span className="ml-auto"><Pill tone={tele.tone} pulse={tele.tone === 'good'}>{tele.label}</Pill></span>
+          </div>
+
+          <section className="grid gap-3 rounded-xl bg-[#e7e9ee] p-3 lg:grid-cols-[minmax(0,2.6fr)_minmax(0,1fr)]">
+            <div className="h-[340px]">
+              <RealtimeChart title="Temperature" seriesName="Temperature, °C" samples={d?.history ?? []} field="temperature" digits={DECIMALS} />
+            </div>
+            <div className="h-[340px]">
+              <NeonBarGauge label="Temperature °C" value={t?.temperature} min={-40} max={d?.sensorType === 'DHT22' ? 80 : 125} fill={['#c084fc', '#f0abfc']} digits={DECIMALS} />
+            </div>
+            <div className="h-[340px]">
+              <RealtimeChart title="Humidity Level" seriesName="Humidity, %" samples={d?.history ?? []} field="humidity" digits={DECIMALS} />
+            </div>
+            <div className="h-[340px]">
+              <NeonBarGauge label="Humidity %" value={t?.humidity} min={0} max={100} fill={['#2563eb', '#60a5fa']} digits={DECIMALS} />
+            </div>
+          </section>
+        </>
+      ) : (
+      <>
       {/* ---------------- Device hero + location ---------------- */}
       <section className="grid gap-4 xl:grid-cols-3">
         <div className="card relative overflow-hidden xl:col-span-2">
@@ -118,7 +226,7 @@ export default function LiveDevicePage() {
 
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2">
-                <h2 className="font-mono text-2xl font-semibold tracking-tight text-white">{d?.deviceId ?? 'Waiting for device…'}</h2>
+                <h2 className="font-mono text-2xl font-semibold tracking-tight text-white">{id ?? 'No device yet'}</h2>
                 {d?.sensorType && <span className="chip bg-accent-500/10 text-accent-300 ring-accent-400/30">{d.sensorType}</span>}
                 <Pill tone={statusTone(d?.status)} pulse={statusTone(d?.status) === 'good'}>{d?.status ?? 'No status yet'}</Pill>
               </div>
@@ -129,9 +237,18 @@ export default function LiveDevicePage() {
                 <span className={clsx(d?.power.state === 'on' ? 'text-brand-300' : d?.power.state === 'off' ? 'text-amber-300' : 'text-slate-500')}>{mode}</span>
               </p>
 
-              {!d && (
+              {!id && (
                 <p className="mt-3 max-w-lg text-sm text-slate-400">
-                  Listening for MQTT messages. The first telemetry or status payload populates this view automatically.
+                  Add a device and its MQTT broker credentials in{' '}
+                  <Link href="/dashboard/setup" className="font-medium text-brand-300 hover:text-brand-200">Device setup</Link>
+                  . Live data appears here as soon as the broker delivers the first message.
+                </p>
+              )}
+              {id && !d && (
+                <p className="mt-3 max-w-lg text-sm text-slate-400">
+                  {link?.state === 'connected'
+                    ? 'Subscribed and waiting for the first telemetry or status message from the device…'
+                    : link?.error ?? 'Connecting to the MQTT broker…'}
                 </p>
               )}
 
@@ -183,7 +300,7 @@ export default function LiveDevicePage() {
           </div>
           <div className="flex flex-1 items-center gap-5 p-5">
             <div className="h-32 w-32 shrink-0">
-              <CountryGlobe country={loc?.country} size={160} />
+              <CountryGlobe country={loc?.country} size={160} marker={marker} markerLabel={record?.name || id} />
             </div>
             <dl className="min-w-0 flex-1 space-y-2.5 text-sm">
               <div>
@@ -216,14 +333,14 @@ export default function LiveDevicePage() {
             </div>
             <div className="px-5 pt-3">
               <div className="mx-auto h-44 max-w-[260px]">
-                <ArcGauge value={g.value} min={g.min} max={g.max} unit={g.unit} ticks={g.ticks} stops={g.stops} />
+                <ArcGauge value={g.value} min={g.min} max={g.max} unit={g.unit} ticks={g.ticks} stops={g.stops} digits={DECIMALS} />
               </div>
               <Sparkline samples={d?.history ?? []} field={g.key} color={g.spark} />
               <dl className="grid grid-cols-3 border-t border-white/[0.06] py-3 text-center text-xs">
                 {(['min', 'avg', 'max'] as const).map((k) => (
                   <div key={k}>
                     <dt className="uppercase tracking-wider text-slate-500">{k}</dt>
-                    <dd className="mt-0.5 font-mono tabular-nums text-slate-200">{g.s ? g.s[k].toFixed(1) : '—'}</dd>
+                    <dd className="mt-0.5 font-mono tabular-nums text-slate-200">{g.s ? g.s[k].toFixed(DECIMALS) : '—'}</dd>
                   </div>
                 ))}
               </dl>
@@ -275,7 +392,11 @@ export default function LiveDevicePage() {
             <div>
               <h2 className="card-title flex items-center gap-2"><Lightbulb className="h-4 w-4 text-accent-300" /> Connected components</h2>
               <p className="card-subtitle">
-                {feed.commandsEnabled ? 'Toggle to publish a command to the device' : 'Read-only until the MQTT command topic is connected'}
+                {canCommand
+                  ? 'Toggle to publish a command to the device'
+                  : link && link.state === 'connected'
+                    ? 'Read-only — set a command topic in Device setup to enable control'
+                    : 'Read-only until the broker connection is up'}
               </p>
             </div>
           </div>
@@ -316,12 +437,12 @@ export default function LiveDevicePage() {
               { icon: Cpu, label: 'Device status', v: d?.status ?? 'No status yet', tone: statusTone(d?.status) },
               { icon: Power, label: 'ESP32 mode', v: mode.replace(' mode', ''), tone: (d?.power.state === 'on' ? 'good' : d?.power.state === 'off' ? 'warn' : 'muted') as Tone },
               { icon: Wifi, label: 'Wi-Fi', v: t?.wifi_connected === undefined ? 'Unknown' : t.wifi_connected ? 'Connected' : 'Disconnected', tone: (t?.wifi_connected === undefined ? 'muted' : t.wifi_connected ? 'good' : 'bad') as Tone },
-              { icon: Server, label: 'MQTT broker', v: ((x) => x.charAt(0).toUpperCase() + x.slice(1))(broker.label.replace('MQTT ', '')), tone: broker.tone },
+              { icon: Server, label: 'MQTT broker', v: linkView.label, tone: linkView.tone, title: link?.error ?? undefined },
               { icon: Radio, label: 'Telemetry', v: tele.tone === 'good' ? 'Running' : tele.label, tone: tele.tone },
               { icon: Network, label: 'Signal', v: signal ? `${signal.label} · ${t!.rssi} dBm` : 'Unknown', tone: (signal ? (signal.bars >= 3 ? 'good' : signal.bars === 2 ? 'warn' : 'bad') : 'muted') as Tone },
-              { icon: feed.commandsEnabled ? Terminal : CircleSlash, label: 'Remote commands', v: feed.commandsEnabled ? 'Enabled' : 'Not configured', tone: (feed.commandsEnabled ? 'good' : 'muted') as Tone },
+              { icon: canCommand ? Terminal : CircleSlash, label: 'Remote commands', v: canCommand ? 'Enabled' : 'Not available', tone: (canCommand ? 'good' : 'muted') as Tone },
             ].map((row) => (
-              <li key={row.label} className="flex items-center justify-between gap-3 px-5 py-3">
+              <li key={row.label} className="flex items-center justify-between gap-3 px-5 py-3" title={'title' in row ? (row.title as string | undefined) : undefined}>
                 <span className="flex items-center gap-2.5 text-sm text-slate-300"><row.icon className="h-4 w-4 text-slate-500" /> {row.label}</span>
                 <Pill tone={row.tone}>{row.v}</Pill>
               </li>
@@ -329,6 +450,9 @@ export default function LiveDevicePage() {
           </ul>
         </div>
       </section>
+
+      </>
+      )}
 
       {/* ---------------- Message stream ---------------- */}
       <MessageStream entries={feed.log} now={now} />

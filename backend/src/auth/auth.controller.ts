@@ -18,6 +18,12 @@ export class AuthController {
     return this.auth.login(dto.username, dto.password);
   }
 
+  @Post('socket-ticket')
+  @HttpCode(200)
+  socketTicket(@CurrentUser() user: AuthUser) {
+    return this.auth.socketTicket(user);
+  }
+
   @Get('me')
   async me(@CurrentUser() current: AuthUser) {
     const user = await this.users.findById(current.sub);

@@ -1,26 +1,14 @@
 'use client';
 
 /**
- * Device feed — the single integration point between MQTT and the UI.
+ * Device feed — live device state for the dashboard (Zustand store).
  *
- * The UI never talks to MQTT directly. Wire your MQTT client like this:
- *
- *   import { deviceFeed } from '@/lib/device-feed';
- *
- *   deviceFeed.setBrokerState('connecting');
- *   client.on('connect', () => deviceFeed.setBrokerState('connected'));
- *   client.on('close',   () => deviceFeed.setBrokerState('disconnected'));
- *   client.on('message', (topic, buf) => deviceFeed.ingest(topic, JSON.parse(buf.toString())));
- *
- *   // Optional — enables the power and LED controls:
- *   deviceFeed.setCommandTransport({
- *     publish: (deviceId, command) => client.publish(`devices/${deviceId}/cmd`, JSON.stringify(command)),
- *   });
- *
- * Message types are detected from their shape, so telemetry and status can share a topic or use separate ones.
+ * Data path: ESP32 → MQTT broker → NestJS (MQTT.js) → Socket.IO /live → `useLiveConnection()` → this store.
+ * Messages are classified by shape (telemetry has temperature/humidity, status has `status`),
+ * so telemetry and status may share a topic or use separate ones.
  */
 
-import { useSyncExternalStore } from 'react';
+import { createStore, useStore } from 'zustand';
 
 /* ----------------------------- Payloads ----------------------------- */
 
@@ -64,6 +52,19 @@ export type LedId = (typeof LEDS)[number]['id'];
 
 export type Switch = { state: 'on' | 'off' | 'unknown'; pending: boolean; error?: string };
 export type BrokerState = 'not_configured' | 'connecting' | 'connected' | 'disconnected';
+export type LinkState = 'connecting' | 'connected' | 'reconnecting' | 'disconnected' | 'error' | 'disabled';
+export type SocketState = 'idle' | 'connecting' | 'connected' | 'error';
+
+/** Backend MQTT client status for one device connection. */
+export interface LinkInfo {
+  connectionId: string;
+  name: string;
+  deviceId: string;
+  state: LinkState;
+  error: string | null;
+  canCommand: boolean;
+  since: string;
+}
 
 export interface Sample {
   t: number;
@@ -96,8 +97,11 @@ export interface LogEntry {
 }
 
 export interface FeedState {
-  broker: BrokerState;
-  commandsEnabled: boolean;
+  socket: SocketState;
+  socketError?: string;
+  links: Record<string, LinkInfo>;
+  /** device_id values actually received on each connection (to spot ID mismatches). */
+  seenOnLink: Record<string, string[]>;
   devices: Record<string, DeviceState>;
   order: string[];
   log: LogEntry[];
@@ -105,17 +109,17 @@ export interface FeedState {
 
 /** No data for this long ⇒ telemetry is considered stale. */
 export const STALE_AFTER_MS = 30_000;
-const HISTORY_LIMIT = 240;
+const HISTORY_LIMIT = 360;
 const LOG_LIMIT = 50;
 
-let state: FeedState = { broker: 'not_configured', commandsEnabled: false, devices: {}, order: [], log: [] };
+const store = createStore<FeedState>(() => ({ socket: 'idle', links: {}, seenOnLink: {}, devices: {}, order: [], log: [] }));
 let transport: CommandTransport | null = null;
 let seq = 0;
-const listeners = new Set<() => void>();
+// read-through accessor so the reducers below stay plain functions
+const S = () => store.getState();
 
 function emit(next: FeedState) {
-  state = next;
-  listeners.forEach((l) => l());
+  store.setState(next, true);
 }
 
 function blankDevice(deviceId: string): DeviceState {
@@ -128,35 +132,39 @@ function blankDevice(deviceId: string): DeviceState {
   };
 }
 
-function log(entry: Omit<LogEntry, 'seq' | 'receivedAt'>): LogEntry[] {
-  return [{ ...entry, seq: ++seq, receivedAt: Date.now() }, ...state.log].slice(0, LOG_LIMIT);
+function log(entry: Omit<LogEntry, 'seq' | 'receivedAt'>, receivedAt = Date.now()): LogEntry[] {
+  return [{ ...entry, seq: ++seq, receivedAt }, ...S().log].slice(0, LOG_LIMIT);
 }
 
 const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
 
 function upsert(deviceId: string, patch: (d: DeviceState) => DeviceState) {
-  const existing = state.devices[deviceId] ?? blankDevice(deviceId);
+  const existing = S().devices[deviceId] ?? blankDevice(deviceId);
   return {
-    devices: { ...state.devices, [deviceId]: patch(existing) },
-    order: state.order.includes(deviceId) ? state.order : [...state.order, deviceId],
+    devices: { ...S().devices, [deviceId]: patch(existing) },
+    order: S().order.includes(deviceId) ? S().order : [...S().order, deviceId],
   };
 }
 
 /** Feed one decoded MQTT message into the store. */
-function ingest(topic: string, payload: unknown) {
+function ingest(topic: string, payload: unknown, receivedAt: number = Date.now(), connectionId?: string) {
   const p = payload as Record<string, unknown> | null;
   if (!p || typeof p !== 'object' || typeof p.device_id !== 'string' || !p.device_id) {
-    emit({ ...state, log: log({ kind: 'rejected', topic, payload, note: 'Missing device_id' }) });
+    emit({ ...S(), log: log({ kind: 'rejected', topic, payload, note: 'Missing device_id' }, receivedAt) });
     return;
   }
-  const now = Date.now();
+  const now = receivedAt;
   const deviceId = p.device_id;
+  if (connectionId) {
+    const seen = S().seenOnLink[connectionId] ?? [];
+    if (!seen.includes(deviceId)) emit({ ...S(), seenOnLink: { ...S().seenOnLink, [connectionId]: [...seen, deviceId].slice(-10) } });
+  }
 
   if (typeof p.status === 'string') {
     const s = p as unknown as StatusPayload;
     const upper = s.status.toUpperCase();
     emit({
-      ...state,
+      ...S(),
       ...upsert(deviceId, (d) => ({
         ...d,
         status: upper,
@@ -166,7 +174,7 @@ function ingest(topic: string, payload: unknown) {
         power:
           upper === 'STANDBY' ? { state: 'off', pending: false } : upper === 'ONLINE' || upper === 'ACTIVE' ? { state: 'on', pending: false } : d.power,
       })),
-      log: log({ kind: 'status', topic, deviceId, payload }),
+      log: log({ kind: 'status', topic, deviceId, payload }, receivedAt),
     });
     return;
   }
@@ -174,7 +182,7 @@ function ingest(topic: string, payload: unknown) {
   if (isNum(p.temperature) || isNum(p.humidity)) {
     const t = p as unknown as TelemetryPayload;
     emit({
-      ...state,
+      ...S(),
       ...upsert(deviceId, (d) => ({
         ...d,
         sensorType: t.sensor_type ?? d.sensorType,
@@ -184,12 +192,12 @@ function ingest(topic: string, payload: unknown) {
         deviceTimestamp: isNum(t.timestamp) ? t.timestamp : d.deviceTimestamp,
         history: [...d.history, { t: now, temperature: t.temperature, humidity: t.humidity }].slice(-HISTORY_LIMIT),
       })),
-      log: log({ kind: 'telemetry', topic, deviceId, payload }),
+      log: log({ kind: 'telemetry', topic, deviceId, payload }, receivedAt),
     });
     return;
   }
 
-  emit({ ...state, log: log({ kind: 'rejected', topic, deviceId, payload, note: 'Unrecognised payload shape' }) });
+  emit({ ...S(), log: log({ kind: 'rejected', topic, deviceId, payload, note: 'Unrecognised payload shape' }, receivedAt) });
 }
 
 async function sendCommand(command: DeviceCommand) {
@@ -199,36 +207,84 @@ async function sendCommand(command: DeviceCommand) {
     upsert(id, (d) => (key === 'power' ? { ...d, power: s } : { ...d, leds: { ...d.leds, [key]: s } }));
 
   if (!transport) return;
-  const current = key === 'power' ? state.devices[id]?.power : state.devices[id]?.leds[key as LedId];
-  emit({ ...state, ...setSwitch({ state: current?.state ?? 'unknown', pending: true }), log: log({ kind: 'command', topic: 'outgoing', deviceId: id, payload: command }) });
+  const current = key === 'power' ? S().devices[id]?.power : S().devices[id]?.leds[key as LedId];
+  emit({ ...S(), ...setSwitch({ state: current?.state ?? 'unknown', pending: true }), log: log({ kind: 'command', topic: 'outgoing', deviceId: id, payload: command }) });
   try {
     await transport.publish(id, command);
     const on = command.state === 'ON' || command.state === 'ACTIVE';
-    emit({ ...state, ...setSwitch({ state: on ? 'on' : 'off', pending: false }) });
+    emit({ ...S(), ...setSwitch({ state: on ? 'on' : 'off', pending: false }) });
   } catch (e) {
-    emit({ ...state, ...setSwitch({ state: current?.state ?? 'unknown', pending: false, error: (e as Error).message }) });
+    emit({ ...S(), ...setSwitch({ state: current?.state ?? 'unknown', pending: false, error: (e as Error).message }) });
   }
 }
 
 export const deviceFeed = {
   ingest,
   sendCommand,
-  setBrokerState(broker: BrokerState) {
-    emit({ ...state, broker });
+  /** Record a payload that was not valid JSON. */
+  rejectRaw(topic: string, raw: unknown, receivedAt = Date.now()) {
+    emit({ ...S(), log: log({ kind: 'rejected', topic, payload: raw, note: 'Not valid JSON' }, receivedAt) });
+  },
+  /** Merge stored readings (e.g. last minutes from the DB) into a device's session history. */
+  seedHistory(deviceId: string, samples: Sample[]) {
+    if (!samples.length) return;
+    emit({
+      ...S(),
+      ...upsert(deviceId, (d) => {
+        const byT = new Map<number, Sample>();
+        for (const s of [...samples, ...d.history]) byT.set(s.t, s);
+        return { ...d, history: [...byT.values()].sort((a, b) => a.t - b.t).slice(-HISTORY_LIMIT) };
+      }),
+    });
+  },
+  setSocket(socket: SocketState, socketError?: string) {
+    emit({ ...S(), socket, socketError });
+  },
+  setLink(info: LinkInfo) {
+    emit({ ...S(), links: { ...S().links, [info.connectionId]: info } });
+  },
+  setLinks(list: LinkInfo[]) {
+    emit({ ...S(), links: Object.fromEntries(list.map((l) => [l.connectionId, l])) });
+  },
+  removeLink(connectionId: string) {
+    const { [connectionId]: gone, ...rest } = S().links;
+    const { [connectionId]: _seen, ...seenRest } = S().seenOnLink;
+    const devices = { ...S().devices };
+    if (gone) delete devices[gone.deviceId];
+    emit({ ...S(), links: rest, seenOnLink: seenRest, devices, order: S().order.filter((d) => d !== gone?.deviceId) });
   },
   setCommandTransport(t: CommandTransport | null) {
     transport = t;
-    emit({ ...state, commandsEnabled: !!t });
   },
-  getState: () => state,
-  subscribe(listener: () => void) {
-    listeners.add(listener);
-    return () => listeners.delete(listener);
-  },
+  getState: () => S(),
+  subscribe: store.subscribe,
 };
 
-export function useDeviceFeed() {
-  return useSyncExternalStore(deviceFeed.subscribe, deviceFeed.getState, deviceFeed.getState);
+/** Aggregate broker status across all configured device connections. */
+export function brokerSummary(s: FeedState): BrokerState {
+  const links = Object.values(s.links).filter((l) => l.state !== 'disabled');
+  if (!links.length) return 'not_configured';
+  if (s.socket !== 'connected') return s.socket === 'error' ? 'disconnected' : 'connecting';
+  if (links.some((l) => l.state === 'connected')) return 'connected';
+  if (links.some((l) => l.state === 'connecting' || l.state === 'reconnecting')) return 'connecting';
+  return 'disconnected';
+}
+
+/**
+ * device_id values received on a connection that don't match the device registered on it —
+ * almost always a typo in the registered Device ID.
+ */
+export function mismatchedIds(s: FeedState, link: LinkInfo | undefined): string[] {
+  if (!link) return [];
+  return (s.seenOnLink[link.connectionId] ?? []).filter((id) => id !== link.deviceId);
+}
+
+export function linkFor(s: FeedState, deviceId: string | undefined) {
+  return deviceId ? Object.values(s.links).find((l) => l.deviceId === deviceId) : undefined;
+}
+
+export function useDeviceFeed<T = FeedState>(selector?: (s: FeedState) => T): T {
+  return useStore(store, selector ?? ((s) => s as unknown as T));
 }
 
 // Development aid: paste a payload in the browser console —

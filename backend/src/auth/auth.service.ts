@@ -26,4 +26,10 @@ export class AuthService {
       user: { id: user.id, username: user.username, fullName: user.fullName, email: user.email, role: user.role },
     };
   }
+
+  /** Short-lived ticket used only to authenticate the Socket.IO connection. */
+  async socketTicket(user: { sub: string; username: string; role: string }) {
+    const ticket = await this.jwt.signAsync({ sub: user.sub, username: user.username, role: user.role, typ: 'socket' }, { expiresIn: '60s' });
+    return { ticket, expiresIn: 60 };
+  }
 }

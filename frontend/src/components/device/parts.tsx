@@ -1,7 +1,7 @@
 'use client';
 
 import clsx from 'clsx';
-import { geoCentroid, geoOrthographic, geoPath, geoGraticule10 } from 'd3-geo';
+import { geoCentroid, geoDistance, geoOrthographic, geoPath, geoGraticule10 } from 'd3-geo';
 import type { Feature, Geometry } from 'geojson';
 import { Check, Copy, Loader2, Power } from 'lucide-react';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
@@ -93,8 +93,15 @@ const graticule = geoGraticule10();
 const GLOBE_SPIN_DEG_PER_SEC = 4;
 /** Duration of one top→bottom laser pass (it then returns bottom→top). */
 const SCAN_SECONDS = 3;
+/** How far the fixed-length beam extends past the globe on each side (px in viewBox units). */
+const BEAM_OVERHANG = 12;
 
-export function CountryGlobe({ country, size = 180 }: { country?: string; size?: number }) {
+/** How long the "<name> FOUND" read-out stays after the beam crosses the device. */
+const FOUND_HOLD_MS = 2200;
+
+export function CountryGlobe({
+  country, size = 180, marker, markerLabel,
+}: { country?: string; size?: number; marker?: { lat: number; lon: number }; markerLabel?: string }) {
   const match = useMemo(
     () => (country ? countries.find((c) => c.properties.name.toLowerCase() === country.trim().toLowerCase()) : undefined),
     [country],
@@ -103,10 +110,20 @@ export function CountryGlobe({ country, size = 180 }: { country?: string; size?:
   const gridRef = useRef<SVGPathElement>(null);
   const hiRef = useRef<SVGPathElement>(null);
   const hiGlowRef = useRef<SVGPathElement>(null);
+  const beamRef = useRef<SVGGElement>(null);
+  const trailRef = useRef<SVGRectElement>(null);
+  const latRef = useRef<SVGTextElement>(null);
+  const dotRef = useRef<SVGGElement>(null);
+  const lockRef = useRef<SVGCircleElement>(null);
+  const foundRef = useRef<SVGGElement>(null);
+  const foundTextRef = useRef<SVGTextElement>(null);
+  const maskRectRef = useRef<SVGRectElement>(null);
+  const chordRef = useRef<SVGLineElement>(null);
   const [reduced, setReduced] = useState(false);
   const r = size / 2 - 4;
   const c = size / 2;
   const uid = useId().replace(/:/g, '');
+  const TRAIL = r * 0.9;
 
   useEffect(() => {
     const isReduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -114,17 +131,23 @@ export function CountryGlobe({ country, size = 180 }: { country?: string; size?:
     const projection = geoOrthographic().scale(r).translate([c, c]).clipAngle(90);
     const path = geoPath(projection);
     // Start with the reported country (or Africa/Europe) facing the viewer, then spin eastward.
-    const [lon0, lat0] = match ? geoCentroid(match) : [20, 15];
+    const [lon0, lat0] = marker ? [marker.lon, marker.lat] : match ? geoCentroid(match) : [20, 15];
     const tilt = -Math.max(-30, Math.min(30, lat0 * 0.6));
     const start = performance.now();
     let raf = 0;
-    let last = 0;
+    let lastGlobe = 0;
+    let lastLabel = 0;
+    let dot: { y: number; visible: boolean } = { y: 0, visible: false };
+    let foundAt = -Infinity;
+    const label = `${(markerLabel ?? 'DEVICE').toUpperCase()} FOUND`;
 
     const draw = (now: number) => {
-      if (now - last >= 33) {
-        last = now;
-        const lon = -lon0 + (isReduced ? 0 : ((now - start) / 1000) * GLOBE_SPIN_DEG_PER_SEC);
-        projection.rotate([lon, tilt]);
+      const elapsed = (now - start) / 1000;
+
+      // Globe: ~30 fps is plenty for a slow spin.
+      if (now - lastGlobe >= 33) {
+        lastGlobe = now;
+        projection.rotate([-lon0 + (isReduced ? 0 : elapsed * GLOBE_SPIN_DEG_PER_SEC), tilt]);
         gridRef.current?.setAttribute('d', path(graticule) ?? '');
         landRef.current?.setAttribute('d', countries.map((f) => path(f) ?? '').join(' '));
         if (match) {
@@ -132,18 +155,76 @@ export function CountryGlobe({ country, size = 180 }: { country?: string; size?:
           hiRef.current?.setAttribute('d', d);
           hiGlowRef.current?.setAttribute('d', d);
         }
+        // live device dot — only on the visible hemisphere
+        if (marker && dotRef.current) {
+          const rot = projection.rotate();
+          const visible = geoDistance([marker.lon, marker.lat], [-rot[0], -rot[1]]) < Math.PI / 2 - 0.05;
+          const pt = projection([marker.lon, marker.lat]);
+          dot = { y: pt ? pt[1] : 0, visible: visible && !!pt };
+          dotRef.current.setAttribute('transform', pt ? `translate(${pt[0].toFixed(2)} ${pt[1].toFixed(2)})` : '');
+          dotRef.current.style.opacity = dot.visible ? '1' : '0';
+        }
       }
-      if (!isReduced) raf = requestAnimationFrame(draw);
-    };
-    draw(performance.now());
-    return () => cancelAnimationFrame(raf);
-  }, [match, r, c]);
 
-  const top = c - r;
-  const bottom = c + r;
+      // Scanner: every frame for a smooth sweep.
+      if (!isReduced) {
+        const phase = (elapsed % (SCAN_SECONDS * 2)) / SCAN_SECONDS; // 0..2
+        const down = phase < 1;
+        const p = down ? phase : 2 - phase;
+        const y = c - r + p * 2 * r;
+        beamRef.current?.setAttribute('transform', `translate(0 ${y.toFixed(2)})`);
+        const ty = String(down ? y - TRAIL : y);
+        const dir = down ? 'down' : 'up';
+        trailRef.current?.setAttribute('y', ty);
+        trailRef.current?.setAttribute('fill', `url(#${uid}-trail-${dir})`);
+        maskRectRef.current?.setAttribute('y', ty);
+        maskRectRef.current?.setAttribute('fill', `url(#${uid}-mask-${dir})`);
+        // bright segment where the beam crosses the planet
+        const half = Math.sqrt(Math.max(0, r * r - (y - c) * (y - c)));
+        chordRef.current?.setAttribute('x1', (c - half).toFixed(2));
+        chordRef.current?.setAttribute('x2', (c + half).toFixed(2));
+        // lock-on: beam crosses the visible device dot
+        if (marker && dot.visible && Math.abs(y - dot.y) < 2.5 && now - foundAt > FOUND_HOLD_MS) foundAt = now;
+        const since = now - foundAt;
+        const showing = since < FOUND_HOLD_MS;
+        if (foundRef.current && foundTextRef.current) {
+          foundRef.current.style.opacity = showing ? String(since > FOUND_HOLD_MS - 400 ? (FOUND_HOLD_MS - since) / 400 : 1) : '0';
+          if (showing) {
+            const chars = Math.min(label.length, Math.floor(since / 32) + 1); // typewriter
+            foundTextRef.current.textContent = label.slice(0, chars) + (chars < label.length ? '_' : '');
+          }
+        }
+        if (lockRef.current) {
+          const k = showing ? Math.min(1, since / 500) : 1;
+          lockRef.current.setAttribute('r', String(4 + k * 9));
+          lockRef.current.style.opacity = showing ? String(1 - k) : '0';
+        }
+
+        if (now - lastLabel >= 90 && latRef.current) {
+          lastLabel = now;
+          const inv = projection.invert?.([c, Math.min(c + r - 0.5, Math.max(c - r + 0.5, y))]);
+          const lat = inv ? inv[1] : NaN;
+          latRef.current.textContent = Number.isFinite(lat) ? `${Math.abs(lat).toFixed(1)}°${lat >= 0 ? 'N' : 'S'}` : '';
+        }
+      }
+      raf = requestAnimationFrame(draw);
+    };
+    raf = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(raf);
+  }, [match, r, c, uid, TRAIL, marker?.lat, marker?.lon, markerLabel]);
+
+  const x0 = c - r - BEAM_OVERHANG;
+  const x1 = c + r + BEAM_OVERHANG;
+  const br = r + 9; // HUD bracket offset
+  const bl = 10; // HUD bracket arm length
 
   return (
-    <svg viewBox={`0 0 ${size} ${size}`} className="h-full w-full" role="img" aria-label={match ? `Rotating globe highlighting ${match.properties.name}` : 'Rotating globe'}>
+    <svg
+      viewBox={`0 0 ${size} ${size}`}
+      className="h-full w-full overflow-visible"
+      role="img"
+      aria-label={match ? `Rotating globe highlighting ${match.properties.name}` : 'Rotating globe'}
+    >
       <defs>
         <radialGradient id={`${uid}-ocean`} cx="38%" cy="32%" r="75%">
           <stop offset="0" stopColor="#12456b" />
@@ -158,16 +239,44 @@ export function CountryGlobe({ country, size = 180 }: { country?: string; size?:
           <stop offset=".55" stopColor="#020617" stopOpacity="0" />
           <stop offset="1" stopColor="#020617" stopOpacity=".55" />
         </radialGradient>
-        {/* laser: symmetric glow band so it reads the same travelling down or up */}
-        <linearGradient id={`${uid}-beam`} x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0" stopColor="#4ade80" stopOpacity="0" />
-          <stop offset=".35" stopColor="#4ade80" stopOpacity=".22" />
-          <stop offset=".5" stopColor="#86efac" stopOpacity=".7" />
-          <stop offset=".65" stopColor="#4ade80" stopOpacity=".22" />
-          <stop offset="1" stopColor="#4ade80" stopOpacity="0" />
+        {/* translucent scan layer trailing the beam: strongest at the beam, fading behind it */}
+        <linearGradient id={`${uid}-trail-down`} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stopColor="#22c55e" stopOpacity="0" />
+          <stop offset="1" stopColor="#22c55e" stopOpacity=".34" />
         </linearGradient>
-        <filter id={`${uid}-glow`} x="-20%" y="-300%" width="140%" height="700%">
-          <feGaussianBlur stdDeviation="2.2" />
+        <linearGradient id={`${uid}-trail-up`} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stopColor="#22c55e" stopOpacity=".34" />
+          <stop offset="1" stopColor="#22c55e" stopOpacity="0" />
+        </linearGradient>
+        <linearGradient id={`${uid}-mask-down`} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stopColor="#fff" stopOpacity="0" />
+          <stop offset="1" stopColor="#fff" stopOpacity="1" />
+        </linearGradient>
+        <linearGradient id={`${uid}-mask-up`} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stopColor="#fff" stopOpacity="1" />
+          <stop offset="1" stopColor="#fff" stopOpacity="0" />
+        </linearGradient>
+        <mask id={`${uid}-trail-mask`} maskUnits="userSpaceOnUse" x="0" y="0" width={size} height={size}>
+          <rect ref={maskRectRef} x={c - r} y={c - r} width={r * 2} height={TRAIL} fill={`url(#${uid}-mask-down)`} />
+        </mask>
+        <pattern id={`${uid}-lines`} width="4" height="3" patternUnits="userSpaceOnUse">
+          <rect width="4" height="1" fill="#86efac" fillOpacity=".22" />
+        </pattern>
+        <linearGradient id={`${uid}-beam-fade`} gradientUnits="userSpaceOnUse" x1={x0} y1="0" x2={x1} y2="0">
+          <stop offset="0" stopColor="#4ade80" stopOpacity=".15" />
+          <stop offset=".08" stopColor="#4ade80" stopOpacity=".9" />
+          <stop offset=".92" stopColor="#4ade80" stopOpacity=".9" />
+          <stop offset="1" stopColor="#4ade80" stopOpacity=".15" />
+        </linearGradient>
+        <filter id={`${uid}-glow`} filterUnits="userSpaceOnUse" x={x0 - 10} y={-size} width={x1 - x0 + 20} height={size * 3}>
+          <feGaussianBlur stdDeviation="2.4" />
+        </filter>
+        <filter id={`${uid}-glow-text`} x="-20%" y="-80%" width="140%" height="260%">
+          <feGaussianBlur stdDeviation=".7" result="b" />
+          <feMerge>
+            <feMergeNode in="b" />
+            <feMergeNode in="SourceGraphic" />
+          </feMerge>
         </filter>
         <clipPath id={`${uid}-clip`}>
           <circle cx={c} cy={c} r={r} />
@@ -186,26 +295,76 @@ export function CountryGlobe({ country, size = 180 }: { country?: string; size?:
           </>
         )}
         <circle cx={c} cy={c} r={r} fill={`url(#${uid}-shade)`} />
-
-        {/* green laser scan: top → bottom → top */}
         {!reduced && (
           <g>
-            <animateTransform
-              attributeName="transform"
-              type="translate"
-              values={`0 ${top}; 0 ${bottom}; 0 ${top}`}
-              keyTimes="0; 0.5; 1"
-              calcMode="linear"
-              dur={`${SCAN_SECONDS * 2}s`}
-              repeatCount="indefinite"
-            />
-            <rect x={c - r} y={-22} width={r * 2} height={44} fill={`url(#${uid}-beam)`} />
-            <line x1={c - r} x2={c + r} y1={0} y2={0} stroke="#22c55e" strokeWidth="4" strokeOpacity=".9" filter={`url(#${uid}-glow)`} />
-            <line x1={c - r} x2={c + r} y1={0} y2={0} stroke="#dcfce7" strokeWidth="1.2" />
+            <rect ref={trailRef} x={c - r} y={c - r} width={r * 2} height={TRAIL} fill={`url(#${uid}-trail-down)`} />
+            {/* scan-line texture inside the trail */}
+            <rect x={c - r} y={c - r} width={r * 2} height={r * 2} fill={`url(#${uid}-lines)`} mask={`url(#${uid}-trail-mask)`} />
           </g>
         )}
       </g>
       <circle cx={c} cy={c} r={r} fill="none" stroke="#5eead4" strokeOpacity=".35" />
+
+      {/* HUD corner brackets */}
+      <g stroke="#5eead4" strokeOpacity=".45" strokeWidth="1.2" fill="none" strokeLinecap="round">
+        <path d={`M${c - br} ${c - br + bl} V${c - br} H${c - br + bl}`} />
+        <path d={`M${c + br - bl} ${c - br} H${c + br} V${c - br + bl}`} />
+        <path d={`M${c - br} ${c + br - bl} V${c + br} H${c - br + bl}`} />
+        <path d={`M${c + br - bl} ${c + br} H${c + br} V${c + br - bl}`} />
+      </g>
+
+      {/* Live device location */}
+      {marker && (
+        <g ref={dotRef} style={{ opacity: 0, transition: 'opacity .3s' }} aria-label={`Device location ${marker.lat.toFixed(2)}, ${marker.lon.toFixed(2)}`}>
+          <circle r="3" fill="#ef4444" opacity=".5">
+            <animate attributeName="r" values="3;9;3" dur="1.8s" repeatCount="indefinite" />
+            <animate attributeName="opacity" values=".55;0;.55" dur="1.8s" repeatCount="indefinite" />
+          </circle>
+          <circle ref={lockRef} r="4" fill="none" stroke="#4ade80" strokeWidth="1.2" style={{ opacity: 0 }} />
+          <circle r="3" fill="#ef4444" stroke="#fee2e2" strokeWidth=".8" />
+        </g>
+      )}
+
+      {/* "<name> FOUND" read-out above the scanner */}
+      {marker && (
+        <g ref={foundRef} style={{ opacity: 0 }} aria-live="polite">
+          <rect x={c - br} y={c - br - 21} width={br * 2} height="13" rx="2" fill="#052e16" fillOpacity=".85" stroke="#22c55e" strokeOpacity=".6" strokeWidth=".6" />
+          <text
+            ref={foundTextRef}
+            x={c}
+            y={c - br - 11.6}
+            textAnchor="middle"
+            fontSize="7.2"
+            fontWeight="700"
+            letterSpacing="1.1"
+            fill="#86efac"
+            fontFamily="var(--font-robot), var(--font-mono)"
+            filter={`url(#${uid}-glow-text)`}
+          />
+        </g>
+      )}
+
+      {/* Fixed-length laser beam */}
+      {!reduced && (
+        <g ref={beamRef} transform={`translate(0 ${c - r})`}>
+          {/* soft glow + core across the full fixed length */}
+          <line x1={x0} x2={x1} y1="0" y2="0" stroke="#22c55e" strokeWidth="5" strokeOpacity=".45" filter={`url(#${uid}-glow)`} />
+          <line x1={x0} x2={x1} y1="0" y2="0" stroke={`url(#${uid}-beam-fade)`} strokeWidth="1.4" />
+          {/* brighter where it crosses the planet */}
+          <line ref={chordRef} x1={c} x2={c} y1="0" y2="0" stroke="#dcfce7" strokeWidth="1.1" />
+          {/* emitters */}
+          {[x0, x1].map((x) => (
+            <g key={x}>
+              <rect x={x - 1.5} y={-5} width="3" height="10" rx="1" fill="#4ade80" />
+              <circle cx={x} cy="0" r="3.2" fill="#4ade80" opacity=".35" filter={`url(#${uid}-glow)`} />
+            </g>
+          ))}
+          {/* live latitude readout */}
+          <g transform={`translate(${x1 - 4} -9)`}>
+            <text ref={latRef} textAnchor="end" fontSize="8" fill="#bbf7d0" fontFamily="var(--font-mono)" letterSpacing=".5" />
+          </g>
+        </g>
+      )}
     </svg>
   );
 }
@@ -258,7 +417,7 @@ export function ArcGauge({
         );
       })}
       {value !== undefined && <circle cx={kx} cy={ky} r="7" fill="#0a1120" stroke="#e2e8f0" strokeWidth="2.5" />}
-      <text x="100" y="108" textAnchor="middle" fontSize="30" fontWeight="600" fill="#f8fafc" fontFamily="var(--font-inter)">
+      <text x="100" y="108" textAnchor="middle" fontSize={digits >= 3 ? 25 : 30} fontWeight="600" fill="#f8fafc" fontFamily="var(--font-inter)" style={{ fontVariantNumeric: 'tabular-nums' }}>
         {value === undefined ? '—' : value.toFixed(digits)}
       </text>
       <text x="100" y="128" textAnchor="middle" fontSize="11" fill="#94a3b8">{unit}</text>

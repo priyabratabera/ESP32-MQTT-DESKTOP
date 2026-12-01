@@ -11,6 +11,7 @@ import { DashboardModule } from './dashboard/dashboard.module';
 import { DatabaseModule } from './database/database.module';
 import { DevicesModule } from './devices/devices.module';
 import { HealthModule } from './health/health.module';
+import { MqttModule } from './mqtt/mqtt.module';
 import { TelemetryModule } from './telemetry/telemetry.module';
 import { UsersModule } from './users/users.module';
 
@@ -41,6 +42,7 @@ import { UsersModule } from './users/users.module';
     DashboardModule,
     DatabaseModule,
     HealthModule,
+    MqttModule,
   ],
   providers: [
     { provide: APP_GUARD, useClass: ThrottlerGuard },

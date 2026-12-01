@@ -12,8 +12,9 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     super({ jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(), ignoreExpiration: false, secretOrKey: secret });
   }
 
-  validate(payload: AuthUser): AuthUser {
-    if (!payload?.sub) throw new UnauthorizedException();
+  validate(payload: AuthUser & { typ?: string }): AuthUser {
+    // socket tickets are only valid for the realtime gateway
+    if (!payload?.sub || payload.typ === 'socket') throw new UnauthorizedException();
     return { sub: payload.sub, username: payload.username, role: payload.role };
   }
 }

@@ -88,15 +88,16 @@ export class TelemetryService {
     return rows.map((r) => ({ ...r, bucket: new Date(r.bucket).toISOString() }));
   }
 
-  async latest(limit: number) {
+  async latest(limit: number, deviceId?: string) {
     const rows: Array<Record<string, any>> = await this.ds.query(
       `SELECT r.id, r.temperature, r.humidity, r.pressure, r.co2, r.power_w AS "powerW", r.rssi,
               r.battery_level AS "batteryLevel", r.recorded_at AS "recordedAt",
               d.id AS "deviceId", d.name AS "deviceName", d.hardware_id AS "hardwareId", d.zone
        FROM sensor_readings r JOIN devices d ON d.id = r.device_id
+       ${deviceId ? 'WHERE r.device_id = $2' : ''}
        ORDER BY r.recorded_at DESC
        LIMIT $1`,
-      [limit],
+      deviceId ? [limit, deviceId] : [limit],
     );
     return rows;
   }

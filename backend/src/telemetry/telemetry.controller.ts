@@ -1,4 +1,4 @@
-import { Body, Controller, DefaultValuePipe, Get, Headers, HttpCode, ParseIntPipe, Post, Query, UnauthorizedException } from '@nestjs/common';
+import { Body, Controller, DefaultValuePipe, Get, Headers, HttpCode, ParseIntPipe, ParseUUIDPipe, Post, Query, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { timingSafeEqual } from 'crypto';
 import { Public } from '../common/public.decorator';
@@ -29,7 +29,10 @@ export class TelemetryController {
   }
 
   @Get('latest')
-  latest(@Query('limit', new DefaultValuePipe(25), ParseIntPipe) limit: number) {
-    return this.telemetry.latest(Math.min(Math.max(limit, 1), 200));
+  latest(
+    @Query('limit', new DefaultValuePipe(25), ParseIntPipe) limit: number,
+    @Query('deviceId', new ParseUUIDPipe({ optional: true })) deviceId?: string,
+  ) {
+    return this.telemetry.latest(Math.min(Math.max(limit, 1), 500), deviceId);
   }
 }

@@ -2,7 +2,7 @@
 
 import clsx from 'clsx';
 import {
-  Bell, BarChart3, ChevronDown, Cpu, LogOut, Menu, Radio, Search, Settings, ShieldAlert, X,
+  Bell, BarChart3, ChevronDown, Cpu, LogOut, Menu, PlugZap, Radio, Search, Settings, ShieldAlert, X,
 } from 'lucide-react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
@@ -13,6 +13,7 @@ import type { Summary, User } from '@/lib/types';
 
 const NAV = [
   { href: '/dashboard', label: 'Live device', icon: Radio },
+  { href: '/dashboard/setup', label: 'Device setup', icon: PlugZap },
   { href: '/dashboard/devices', label: 'Devices', icon: Cpu },
   { href: '/dashboard/alerts', label: 'Alerts', icon: ShieldAlert, badge: true },
   { href: '/dashboard/analytics', label: 'Analytics', icon: BarChart3 },
