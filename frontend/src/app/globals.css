@@ -1,0 +1,78 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+}
+
+html,
+body {
+  background: #050a14;
+  color: #e2e8f0;
+  -webkit-font-smoothing: antialiased;
+}
+
+@layer components {
+  .card {
+    @apply rounded-xl border border-white/[0.06] bg-ink-900/80 shadow-card backdrop-blur;
+  }
+  .card-header {
+    @apply flex items-center justify-between gap-3 border-b border-white/[0.06] px-5 py-4;
+  }
+  .card-title {
+    @apply text-sm font-semibold tracking-tight text-slate-100;
+  }
+  .card-subtitle {
+    @apply mt-0.5 text-xs text-slate-400;
+  }
+  .btn {
+    @apply inline-flex items-center justify-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition
+      focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-400/60 disabled:cursor-not-allowed disabled:opacity-60;
+  }
+  .btn-primary {
+    @apply btn bg-brand-400 font-semibold text-ink-950 shadow-glow hover:bg-brand-300 active:bg-brand-500;
+  }
+  .btn-ghost {
+    @apply btn border border-white/10 bg-white/[0.03] text-slate-200 hover:bg-white/[0.07];
+  }
+  .input {
+    @apply w-full rounded-lg border border-white/10 bg-ink-950/60 px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500
+      transition focus:border-brand-400/60 focus:outline-none focus:ring-4 focus:ring-brand-400/10;
+  }
+  .chip {
+    @apply inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium ring-1 ring-inset;
+  }
+  .seg {
+    @apply inline-flex rounded-lg border border-white/10 bg-ink-950/60 p-0.5;
+  }
+  .seg > button {
+    @apply rounded-md px-2.5 py-1 text-xs font-medium text-slate-400 transition hover:text-slate-200;
+  }
+  .seg > button[data-active='true'] {
+    @apply bg-white/10 text-white shadow;
+  }
+}
+
+/* Scrollbars */
+* { scrollbar-width: thin; scrollbar-color: #253556 transparent; }
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-thumb { background: #1a2742; border-radius: 8px; }
+
+/* Login scene animations */
+@keyframes float { 0%,100% { transform: translateY(0) } 50% { transform: translateY(-6px) } }
+@keyframes blink { 0%,100% { opacity: 1 } 50% { opacity: .15 } }
+@keyframes ring { 0% { transform: scale(.4); opacity: .9 } 100% { transform: scale(2.4); opacity: 0 } }
+@keyframes dash { to { stroke-dashoffset: -40 } }
+@keyframes spin-slow { to { transform: rotate(360deg) } }
+@keyframes twinkle { 0%,100% { opacity: .2 } 50% { opacity: 1 } }
+.anim-float { animation: float 6s ease-in-out infinite; transform-box: fill-box; }
+.anim-blink { animation: blink 1.4s ease-in-out infinite; }
+.anim-ring { animation: ring 2.4s ease-out infinite; transform-box: fill-box; transform-origin: center; }
+.anim-dash { animation: dash 1.2s linear infinite; }
+.anim-spin { animation: spin-slow 40s linear infinite; transform-box: fill-box; transform-origin: center; }
+.anim-twinkle { animation: twinkle 3s ease-in-out infinite; }
+
+@media (prefers-reduced-motion: reduce) {
+  .anim-float, .anim-blink, .anim-ring, .anim-dash, .anim-spin, .anim-twinkle { animation: none !important; }
+}
