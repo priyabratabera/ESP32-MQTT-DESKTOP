@@ -14,7 +14,7 @@ echarts.use([LineChart, GridComponent, LegendComponent, TooltipComponent, Canvas
 /*  Full-screen helper                                                  */
 /* ------------------------------------------------------------------ */
 
-function useFullscreen<T extends HTMLElement>() {
+export function useFullscreen<T extends HTMLElement>() {
   const ref = useRef<T>(null);
   const [full, setFull] = useState(false);
   useEffect(() => {
@@ -29,12 +29,12 @@ function useFullscreen<T extends HTMLElement>() {
   return { ref, full, toggle };
 }
 
-function FullscreenButton({ full, onClick, dark }: { full: boolean; onClick: () => void; dark?: boolean }) {
+export function FullscreenButton({ full, onClick, dark }: { full: boolean; onClick: () => void; dark?: boolean }) {
   const Icon = full ? Minimize2 : Maximize2;
   return (
     <button
       onClick={onClick}
-      className={`absolute right-3 top-3 z-10 rounded p-1 transition ${dark ? 'text-slate-500 hover:bg-white/10 hover:text-slate-200' : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800'}`}
+      className={`absolute right-3 top-3 z-10 rounded p-1 transition [.card-header_&]:top-1/2 [.card-header_&]:-translate-y-1/2 ${dark ? 'text-slate-500 hover:bg-white/10 hover:text-slate-200' : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800'}`}
       aria-label={full ? 'Exit full screen' : 'Full screen'}
       title={full ? 'Exit full screen' : 'Full screen'}
     >
@@ -67,9 +67,24 @@ function niceAxis(values: number[]) {
   return { min: +min.toFixed(4), max: +max.toFixed(4), step, decimals };
 }
 
+/** Readings further apart than this are a gap (device offline) — the line is broken, not interpolated. */
+export const GAP_MS = 30_000;
+
 export function RealtimeChart({
-  title, seriesName, samples, field, color = '#3b82c4', windowMs = 120_000, digits = 3,
-}: { title: string; seriesName: string; samples: Sample[]; field: 'temperature' | 'humidity'; color?: string; windowMs?: number; digits?: number }) {
+  title, seriesName, samples, field, color = '#3b82c4', windowMs = 120_000, digits = 3, dark = false, framed = true,
+}: {
+  title: string;
+  seriesName: string;
+  samples: Sample[];
+  field: 'temperature' | 'humidity';
+  color?: string;
+  windowMs?: number;
+  digits?: number;
+  /** Dark styling for use inside the dashboard's dark cards. */
+  dark?: boolean;
+  /** Render the white card frame, title and full-screen button. */
+  framed?: boolean;
+}) {
   const fs = useFullscreen<HTMLDivElement>();
   const chartEl = useRef<HTMLDivElement>(null);
   const chart = useRef<echarts.ECharts | null>(null);
@@ -96,10 +111,14 @@ export function RealtimeChart({
       const c = chart.current;
       if (!c) return;
       const now = Date.now();
-      const pts = latest.current
-        .filter((s) => typeof s[field] === 'number' && s.t >= now - windowMs - 5000)
-        .map((s) => [s.t, s[field] as number]);
-      const axis = niceAxis(pts.map((p) => p[1]));
+      const raw = latest.current.filter((s) => typeof s[field] === 'number' && s.t >= now - windowMs - 5000);
+      const pts: Array<[number, number | null]> = [];
+      raw.forEach((s, i) => {
+        if (i > 0 && s.t - raw[i - 1].t > GAP_MS) pts.push([s.t - 1, null]); // break the line across gaps
+        pts.push([s.t, s[field] as number]);
+      });
+      const axis = niceAxis(raw.map((s) => s[field] as number));
+      const ink = dark ? { label: '#94a3b8', axis: 'rgba(148,163,184,.25)', grid: 'rgba(148,163,184,.08)', legend: '#cbd5e1' } : { label: '#64748b', axis: '#cbd5e1', grid: '#eef2f7', legend: '#475569' };
       c.setOption(
         {
           animation: false,
@@ -110,14 +129,14 @@ export function RealtimeChart({
             icon: 'rect',
             itemWidth: 40,
             itemHeight: 12,
-            textStyle: { color: '#475569', fontSize: 12 },
+            textStyle: { color: ink.legend, fontSize: 12 },
           },
           tooltip: {
             trigger: 'axis',
             axisPointer: { type: 'line', lineStyle: { color: '#94a3b8', type: 'dashed' } },
             formatter: (params: unknown) => {
-              const p = (params as Array<{ value: [number, number] }>)[0];
-              if (!p) return '';
+              const p = (params as Array<{ value: [number, number | null] }>)[0];
+              if (!p || p.value[1] === null) return '';
               return `<div style="font:12px var(--font-inter)"><div style="color:#64748b">${hms(p.value[0])}</div><b style="font-family:var(--font-mono)">${p.value[1].toFixed(digits)}</b> ${seriesName.split(',')[1] ?? ''}</div>`;
             },
           },
@@ -126,17 +145,17 @@ export function RealtimeChart({
             min: now - windowMs,
             max: now,
             splitNumber: 4,
-            axisLine: { lineStyle: { color: '#cbd5e1' } },
+            axisLine: { lineStyle: { color: ink.axis } },
             axisTick: { show: false },
-            splitLine: { show: true, lineStyle: { color: '#eef2f7' } },
-            axisLabel: { color: '#64748b', formatter: (v: number) => hms(v), hideOverlap: true },
+            splitLine: { show: true, lineStyle: { color: ink.grid } },
+            axisLabel: { color: ink.label, formatter: (v: number) => hms(v), hideOverlap: true },
           },
           yAxis: {
             type: 'value',
             ...(axis ? { min: axis.min, max: axis.max, interval: axis.step } : { scale: true }),
-            axisLine: { show: true, lineStyle: { color: '#cbd5e1' } },
-            splitLine: { lineStyle: { color: '#eef2f7' } },
-            axisLabel: { color: '#64748b', formatter: (v: number) => v.toFixed(axis?.decimals ?? 1) },
+            axisLine: { show: true, lineStyle: { color: ink.axis } },
+            splitLine: { lineStyle: { color: ink.grid } },
+            axisLabel: { color: ink.label, formatter: (v: number) => v.toFixed(axis?.decimals ?? 1) },
           },
           series: [
             {
@@ -145,9 +164,10 @@ export function RealtimeChart({
               data: pts,
               showSymbol: false,
               smooth: false,
+              connectNulls: false,
               lineStyle: { color, width: 2 },
               itemStyle: { color },
-              areaStyle: { color: `${color}14` },
+              areaStyle: { color: `${color}${dark ? '22' : '14'}` },
             },
           ],
         },
@@ -157,8 +177,11 @@ export function RealtimeChart({
     draw();
     const id = setInterval(draw, 1000);
     return () => clearInterval(id);
-  }, [field, seriesName, color, windowMs, digits, samples]);
+  }, [field, seriesName, color, windowMs, digits, samples, dark]);
 
+  if (!framed) {
+    return <div ref={chartEl} className="h-full min-h-[220px] w-full" role="img" aria-label={`${title} over the last ${Math.round(windowMs / 60000)} minutes`} />;
+  }
   return (
     <div ref={fs.ref} className="relative flex h-full flex-col rounded-lg bg-white shadow-sm">
       <FullscreenButton full={fs.full} onClick={fs.toggle} />
@@ -243,41 +266,133 @@ export function SevenSegment({ text, color, height = 40, ghost = true }: { text:
 
 const BARS = 46;
 
+type RangeMode = 'auto' | 'full';
+
+/**
+ * AUTO range: a window around recent readings (at least `minSpan` wide) so small real changes
+ * are visible. Uses hysteresis — the window only moves when the value nears an edge — so the
+ * scale doesn't jitter on every message.
+ */
+function useAutoRange(values: number[], current: number | undefined, minSpan: number, bounds: [number, number]) {
+  const range = useRef<[number, number] | null>(null);
+  const all = current === undefined ? values : [...values, current];
+  if (!all.length) return null;
+  const lo = Math.min(...all);
+  const hi = Math.max(...all);
+  const r = range.current;
+  const margin = (r ? r[1] - r[0] : minSpan) * 0.12;
+  if (!r || lo < r[0] + margin || hi > r[1] - margin || r[1] - r[0] > Math.max(minSpan, (hi - lo) * 3)) {
+    const span = Math.max(minSpan, (hi - lo) * 1.6);
+    const mid = (lo + hi) / 2;
+    let a = Math.floor(mid - span / 2);
+    let b = Math.ceil(mid + span / 2);
+    if (a < bounds[0]) [a, b] = [bounds[0], bounds[0] + (b - a)];
+    if (b > bounds[1]) [a, b] = [bounds[1] - (b - a), bounds[1]];
+    range.current = [a, b];
+  }
+  return range.current;
+}
+
 export function NeonBarGauge({
-  label, value, min, max, fill, digits = 3,
-}: { label: string; value?: number; min: number; max: number; fill: [string, string]; digits?: number }) {
+  label, value, min, max, fill, digits = 3, history = [], minSpan, updatedAt,
+}: {
+  label: string;
+  value?: number;
+  /** Full sensor range. */
+  min: number;
+  max: number;
+  fill: [string, string];
+  digits?: number;
+  /** Recent readings, used to size the AUTO range. */
+  history?: number[];
+  /** Narrowest AUTO window (in the reading's unit). */
+  minSpan: number;
+  /** Receive time of the latest reading — each new message flashes the gauge. */
+  updatedAt?: number;
+}) {
   const fs = useFullscreen<HTMLDivElement>();
-  const pct = value === undefined ? 0 : Math.min(1, Math.max(0, (value - min) / (max - min)));
-  const lit = Math.round(pct * BARS);
+  const [mode, setMode] = useState<RangeMode>('auto');
+  const auto = useAutoRange(history, value, minSpan, [min, max]);
+  const [lo, hi] = mode === 'auto' && auto ? auto : [min, max];
+
+  const exact = value === undefined ? 0 : Math.min(1, Math.max(0, (value - lo) / (hi - lo))) * BARS;
+  const full = Math.floor(exact);
+  const partial = exact - full; // brightness of the top, partially-lit segment
+
+  // change marker + flash on every new message
+  const prev = useRef<{ v?: number; at?: number }>({});
+  const [delta, setDelta] = useState<{ d: number; key: number } | null>(null);
+  const [flash, setFlash] = useState(0);
+  useEffect(() => {
+    if (updatedAt === undefined || updatedAt === prev.current.at) return;
+    if (prev.current.v !== undefined && value !== undefined && value !== prev.current.v) {
+      setDelta({ d: value - prev.current.v, key: updatedAt });
+    }
+    prev.current = { v: value, at: updatedAt };
+    setFlash(updatedAt);
+    const t = setTimeout(() => setFlash(0), 450);
+    return () => clearTimeout(t);
+  }, [updatedAt, value]);
+  useEffect(() => {
+    if (!delta) return;
+    const t = setTimeout(() => setDelta(null), 2500);
+    return () => clearTimeout(t);
+  }, [delta]);
+
   const cyan = '#67e8f9';
+  const fmtScale = (n: number) => (Number.isInteger(n) ? String(n) : n.toFixed(1));
+
   return (
     <div ref={fs.ref} className="relative flex h-full flex-col items-center justify-between rounded-lg bg-black px-6 py-5">
       <FullscreenButton full={fs.full} onClick={fs.toggle} dark />
-      <div className="flex min-h-[44px] items-center">
-        {value === undefined ? (
-          <SevenSegment text="--.---" color={cyan} height={34} />
-        ) : (
-          <SevenSegment text={value.toFixed(digits)} color={cyan} height={34} />
+      <button
+        onClick={() => setMode((m) => (m === 'auto' ? 'full' : 'auto'))}
+        className="absolute left-3 top-3 z-10 rounded border px-1.5 py-0.5 text-[9px] font-bold tracking-[0.15em] transition hover:bg-white/5"
+        style={{ color: cyan, borderColor: `${cyan}55`, fontFamily: 'var(--font-robot), var(--font-mono)' }}
+        title={mode === 'auto' ? 'Auto range: zoomed around recent readings. Click for full sensor range.' : 'Full sensor range. Click for auto range.'}
+        aria-label={`Scale: ${mode === 'auto' ? 'auto range' : 'full range'}. Toggle`}
+      >
+        {mode === 'auto' ? 'AUTO' : 'FULL'}
+      </button>
+
+      <div className="relative flex min-h-[44px] items-center">
+        <SevenSegment text={value === undefined ? '--.---' : value.toFixed(digits)} color={cyan} height={34} />
+        {delta && (
+          <span
+            key={delta.key}
+            className="absolute -bottom-3 right-0 animate-fade-up font-mono text-[10px] font-semibold tabular-nums"
+            style={{ color: delta.d > 0 ? '#fda4af' : '#93c5fd' }}
+            aria-live="polite"
+          >
+            {delta.d > 0 ? '▲ +' : '▼ '}
+            {delta.d.toFixed(digits)}
+          </span>
         )}
       </div>
 
       <div className="relative flex flex-1 items-stretch gap-3 py-3">
-        <div className="flex w-16 flex-col-reverse gap-[2px]" role="meter" aria-valuemin={min} aria-valuemax={max} aria-valuenow={value} aria-label={label}>
+        <div className="flex w-16 flex-col-reverse gap-[2px]" role="meter" aria-valuemin={lo} aria-valuemax={hi} aria-valuenow={value} aria-label={`${label} (${mode} range)`}>
           {Array.from({ length: BARS }).map((_, i) => {
-            const on = i < lit;
             const tone = i / BARS < 0.5 ? fill[0] : fill[1];
+            const level = i < full ? 1 : i === full ? partial : 0;
+            const isTop = level > 0 && (i === full || (i === full - 1 && partial === 0));
             return (
-              <span
-                key={i}
-                className="h-[3px] w-full rounded-[1px] transition-colors duration-500"
-                style={on ? { background: tone, boxShadow: `0 0 8px ${tone}` } : { background: `${fill[1]}1f` }}
-              />
+              <span key={i} className="relative h-[3px] w-full rounded-[1px]" style={{ background: `${fill[1]}1f` }}>
+                <span
+                  className="absolute inset-0 rounded-[1px] transition-[opacity,box-shadow] duration-500"
+                  style={{
+                    background: isTop && flash ? '#ffffff' : tone,
+                    opacity: level,
+                    boxShadow: level > 0 ? `0 0 ${isTop && flash ? 14 : 8}px ${tone}` : 'none',
+                  }}
+                />
+              </span>
             );
           })}
         </div>
         <div className="flex flex-col justify-between py-0.5">
-          <SevenSegment text={String(max)} color={cyan} height={16} ghost={false} />
-          <SevenSegment text={String(min)} color={cyan} height={16} ghost={false} />
+          <SevenSegment text={fmtScale(hi)} color={cyan} height={16} ghost={false} />
+          <SevenSegment text={fmtScale(lo)} color={cyan} height={16} ghost={false} />
         </div>
       </div>
 

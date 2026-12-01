@@ -100,8 +100,14 @@ const BEAM_OVERHANG = 12;
 const FOUND_HOLD_MS = 2200;
 
 export function CountryGlobe({
-  country, size = 180, marker, markerLabel,
-}: { country?: string; size?: number; marker?: { lat: number; lon: number }; markerLabel?: string }) {
+  country, size = 180, marker, onLockChange,
+}: {
+  country?: string;
+  size?: number;
+  marker?: { lat: number; lon: number };
+  /** Called when the beam locks onto / releases the device marker. */
+  onLockChange?: (locked: boolean) => void;
+}) {
   const match = useMemo(
     () => (country ? countries.find((c) => c.properties.name.toLowerCase() === country.trim().toLowerCase()) : undefined),
     [country],
@@ -115,8 +121,8 @@ export function CountryGlobe({
   const latRef = useRef<SVGTextElement>(null);
   const dotRef = useRef<SVGGElement>(null);
   const lockRef = useRef<SVGCircleElement>(null);
-  const foundRef = useRef<SVGGElement>(null);
-  const foundTextRef = useRef<SVGTextElement>(null);
+  const onLockRef = useRef(onLockChange);
+  onLockRef.current = onLockChange;
   const maskRectRef = useRef<SVGRectElement>(null);
   const chordRef = useRef<SVGLineElement>(null);
   const [reduced, setReduced] = useState(false);
@@ -139,7 +145,7 @@ export function CountryGlobe({
     let lastLabel = 0;
     let dot: { y: number; visible: boolean } = { y: 0, visible: false };
     let foundAt = -Infinity;
-    const label = `${(markerLabel ?? 'DEVICE').toUpperCase()} FOUND`;
+    let wasShowing = false;
 
     const draw = (now: number) => {
       const elapsed = (now - start) / 1000;
@@ -187,12 +193,9 @@ export function CountryGlobe({
         if (marker && dot.visible && Math.abs(y - dot.y) < 2.5 && now - foundAt > FOUND_HOLD_MS) foundAt = now;
         const since = now - foundAt;
         const showing = since < FOUND_HOLD_MS;
-        if (foundRef.current && foundTextRef.current) {
-          foundRef.current.style.opacity = showing ? String(since > FOUND_HOLD_MS - 400 ? (FOUND_HOLD_MS - since) / 400 : 1) : '0';
-          if (showing) {
-            const chars = Math.min(label.length, Math.floor(since / 32) + 1); // typewriter
-            foundTextRef.current.textContent = label.slice(0, chars) + (chars < label.length ? '_' : '');
-          }
+        if (showing !== wasShowing) {
+          wasShowing = showing;
+          onLockRef.current?.(showing);
         }
         if (lockRef.current) {
           const k = showing ? Math.min(1, since / 500) : 1;
@@ -205,13 +208,18 @@ export function CountryGlobe({
           const inv = projection.invert?.([c, Math.min(c + r - 0.5, Math.max(c - r + 0.5, y))]);
           const lat = inv ? inv[1] : NaN;
           latRef.current.textContent = Number.isFinite(lat) ? `${Math.abs(lat).toFixed(1)}°${lat >= 0 ? 'N' : 'S'}` : '';
+          // keep the latitude tag clear of the HUD corner brackets
+          latRef.current.style.opacity = Math.abs(y - c) > r * 0.8 ? '0' : '1';
         }
       }
       raf = requestAnimationFrame(draw);
     };
     raf = requestAnimationFrame(draw);
-    return () => cancelAnimationFrame(raf);
-  }, [match, r, c, uid, TRAIL, marker?.lat, marker?.lon, markerLabel]);
+    return () => {
+      cancelAnimationFrame(raf);
+      if (wasShowing) onLockRef.current?.(false);
+    };
+  }, [match, r, c, uid, TRAIL, marker?.lat, marker?.lon]);
 
   const x0 = c - r - BEAM_OVERHANG;
   const x1 = c + r + BEAM_OVERHANG;
@@ -325,25 +333,6 @@ export function CountryGlobe({
         </g>
       )}
 
-      {/* "<name> FOUND" read-out above the scanner */}
-      {marker && (
-        <g ref={foundRef} style={{ opacity: 0 }} aria-live="polite">
-          <rect x={c - br} y={c - br - 21} width={br * 2} height="13" rx="2" fill="#052e16" fillOpacity=".85" stroke="#22c55e" strokeOpacity=".6" strokeWidth=".6" />
-          <text
-            ref={foundTextRef}
-            x={c}
-            y={c - br - 11.6}
-            textAnchor="middle"
-            fontSize="7.2"
-            fontWeight="700"
-            letterSpacing="1.1"
-            fill="#86efac"
-            fontFamily="var(--font-robot), var(--font-mono)"
-            filter={`url(#${uid}-glow-text)`}
-          />
-        </g>
-      )}
-
       {/* Fixed-length laser beam */}
       {!reduced && (
         <g ref={beamRef} transform={`translate(0 ${c - r})`}>
@@ -366,6 +355,47 @@ export function CountryGlobe({
         </g>
       )}
     </svg>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/*  Scanner HUD read-out ("<NAME> FOUND")                               */
+/* ------------------------------------------------------------------ */
+
+export function ScanReadout({ locked, name, active, offline = false }: { locked: boolean; name: string; active: boolean; offline?: boolean }) {
+  const label = `${name.toUpperCase()} FOUND`;
+  const [chars, setChars] = useState(0);
+  useEffect(() => {
+    if (!locked) return setChars(0);
+    setChars(1);
+    const id = setInterval(() => setChars((n) => (n >= label.length ? n : n + 1)), 30); // typewriter
+    return () => clearInterval(id);
+  }, [locked, label]);
+
+  const text = locked ? label.slice(0, Math.max(1, chars)) : offline ? 'DEVICE OFFLINE' : active ? 'SCANNING' : 'NO LOCATION';
+  return (
+    <div
+      className={clsx(
+        'inline-flex min-h-7 max-w-full items-start gap-2 rounded-md border px-2.5 py-1.5 transition-all duration-300',
+        locked
+          ? 'border-green-500/70 bg-green-950/80 shadow-[0_0_18px_-4px_rgba(34,197,94,.7)]'
+          : offline
+            ? 'border-rose-500/30 bg-rose-950/30'
+            : 'border-green-500/20 bg-green-950/30',
+      )}
+      role="status"
+      aria-live="polite"
+      aria-label={locked ? label : text}
+    >
+      <span className={clsx('mt-[5px] h-1.5 w-1.5 shrink-0 rounded-full', locked ? 'bg-green-400' : offline ? 'bg-rose-500/70' : active ? 'animate-pulse bg-green-500/60' : 'bg-slate-600')} />
+      <span
+        className={clsx('min-w-0 whitespace-normal break-words text-[12px] font-bold uppercase leading-[1.35] tracking-[0.1em]', locked ? 'text-green-300' : offline ? 'text-rose-400/70' : 'text-green-500/50')}
+        style={{ fontFamily: 'var(--font-robot), var(--font-mono)', textShadow: locked ? '0 0 8px rgba(74,222,128,.8)' : 'none' }}
+      >
+        {text}
+        {locked && chars < label.length ? '_' : !locked && active ? '…' : ''}
+      </span>
+    </div>
   );
 }
 
@@ -436,11 +466,26 @@ export function Sparkline({ samples, field, color }: { samples: Sample[]; field:
   const span = hi - lo || 1;
   const t0 = pts[0].t;
   const t1 = pts[pts.length - 1].t || t0 + 1;
-  const line = pts.map((p) => `${(((p.t - t0) / (t1 - t0 || 1)) * 196 + 2).toFixed(1)},${(36 - (((p[field] as number) - lo) / span) * 32).toFixed(1)}`).join(' ');
+  const xy = (p: Sample) => `${(((p.t - t0) / (t1 - t0 || 1)) * 196 + 2).toFixed(1)},${(36 - (((p[field] as number) - lo) / span) * 32).toFixed(1)}`;
+  // split into runs; a gap longer than 30 s (device offline) is left empty rather than interpolated
+  const runs: Sample[][] = [];
+  pts.forEach((p, i) => {
+    if (i === 0 || p.t - pts[i - 1].t > 30_000) runs.push([]);
+    runs[runs.length - 1].push(p);
+  });
   return (
     <svg viewBox="0 0 200 40" className="h-10 w-full" preserveAspectRatio="none" role="img" aria-label={`${field} trend this session`}>
-      <polyline points={`2,40 ${line} 198,40`} fill={color} fillOpacity=".12" stroke="none" />
-      <polyline points={line} fill="none" stroke={color} strokeWidth="2" vectorEffect="non-scaling-stroke" strokeLinejoin="round" />
+      {runs.map((run, i) => {
+        const line = run.map(xy).join(' ');
+        const x0 = xy(run[0]).split(',')[0];
+        const x1 = xy(run[run.length - 1]).split(',')[0];
+        return (
+          <g key={i}>
+            <polyline points={`${x0},40 ${line} ${x1},40`} fill={color} fillOpacity=".12" stroke="none" />
+            <polyline points={line} fill="none" stroke={color} strokeWidth="2" vectorEffect="non-scaling-stroke" strokeLinejoin="round" />
+          </g>
+        );
+      })}
     </svg>
   );
 }

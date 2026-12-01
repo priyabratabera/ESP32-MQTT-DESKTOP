@@ -172,7 +172,13 @@ function ingest(topic: string, payload: unknown, receivedAt: number = Date.now()
         lastMessageId: isNum(s.message_id) ? s.message_id : d.lastMessageId,
         deviceTimestamp: isNum(s.timestamp) ? s.timestamp : d.deviceTimestamp,
         power:
-          upper === 'STANDBY' ? { state: 'off', pending: false } : upper === 'ONLINE' || upper === 'ACTIVE' ? { state: 'on', pending: false } : d.power,
+          upper === 'STANDBY'
+            ? { state: 'off', pending: false }
+            : upper === 'ONLINE' || upper === 'ACTIVE'
+              ? { state: 'on', pending: false }
+              : upper === 'OFFLINE' || upper === 'DISCONNECTED'
+                ? { state: 'unknown', pending: false }
+                : d.power,
       })),
       log: log({ kind: 'status', topic, deviceId, payload }, receivedAt),
     });

@@ -8,15 +8,15 @@ import { useQuery } from '@tanstack/react-query';
 import Link from 'next/link';
 import { useEffect, useMemo, useState } from 'react';
 import {
-  ArcGauge, Bars, CopyText, CountryGlobe, Esp32Board, LedBulb, PowerControl, Sparkline, Toggle, ago, useNow,
+  ArcGauge, Bars, CopyText, CountryGlobe, Esp32Board, LedBulb, PowerControl, ScanReadout, Sparkline, Toggle, ago, useNow,
 } from '@/components/device/parts';
-import { NeonBarGauge, RealtimeChart } from '@/components/device/classic';
+import { FullscreenButton, NeonBarGauge, RealtimeChart, useFullscreen } from '@/components/device/classic';
 import IdMismatch from '@/components/setup/IdMismatch';
 import { PageHeader, Segmented } from '@/components/ui/primitives';
 import { api } from '@/lib/api';
 import {
   LEDS, STALE_AFTER_MS, brokerSummary, comfortFromDewPoint, deviceFeed, dewPoint, heatIndex, linkFor, signalQuality, useDeviceFeed,
-  type BrokerState, type DeviceState, type LinkState, type LogEntry,
+  type BrokerState, type DeviceState, type LinkState, type LogEntry, type Sample,
 } from '@/lib/device-feed';
 
 /* ------------------------------------------------------------------ */
@@ -79,6 +79,13 @@ const DECIMALS = 3;
 interface DeviceRecord { id: string; hardwareId: string; name: string; latitude: number | null; longitude: number | null }
 interface ReadingRow { temperature: number | null; humidity: number | null; recordedAt: string }
 
+const round3 = (v: number | null) => (v === null ? undefined : Math.round(v * 1000) / 1000);
+
+/** Readings from the last 2 minutes (same window as the classic charts). */
+function recentValues(d: DeviceState | undefined, field: 'temperature' | 'humidity', now: number) {
+  return (d?.history ?? []).filter((x) => x.t >= now - 120_000 && typeof x[field] === 'number').map((x) => x[field] as number);
+}
+
 function stats(values: number[]) {
   if (!values.length) return null;
   return { min: Math.min(...values), max: Math.max(...values), avg: values.reduce((a, b) => a + b, 0) / values.length };
@@ -90,6 +97,7 @@ export default function LiveDevicePage() {
   const feed = useDeviceFeed();
   const now = useNow();
   const [selected, setSelected] = useState<string | null>(null);
+  const [locked, setLocked] = useState(false);
   // configured devices first, then any other device_id seen on a wildcard topic
   const ids = useMemo(() => {
     const configured = Object.values(feed.links).map((l) => l.deviceId);
@@ -122,7 +130,11 @@ export default function LiveDevicePage() {
   // Registered device record: display name + coordinates resolved by the API.
   const devices = useQuery({ queryKey: ['devices'], queryFn: () => api<DeviceRecord[]>('devices'), refetchInterval: 60_000 });
   const record = devices.data?.find((x) => x.hardwareId === id);
-  const marker = record?.latitude != null && record?.longitude != null ? { lat: record.latitude, lon: record.longitude } : undefined;
+  // The red "live" dot is shown only while the device is online: an ONLINE/ACTIVE status, or —
+  // when the firmware sends no status — telemetry received within the stale window.
+  const deviceLive = d?.status ? statusTone(d.status) === 'good' : !!d?.telemetryAt && now - d.telemetryAt <= STALE_AFTER_MS;
+  const hasCoords = record?.latitude != null && record?.longitude != null;
+  const marker = hasCoords && deviceLive ? { lat: record!.latitude!, lon: record!.longitude! } : undefined;
 
   // Pre-fill trends with the last readings stored in PostgreSQL so charts aren't empty after a refresh.
   const recent = useQuery({
@@ -135,7 +147,8 @@ export default function LiveDevicePage() {
     if (!id || !recent.data) return;
     deviceFeed.seedHistory(
       id,
-      recent.data.map((r) => ({ t: Date.parse(r.recordedAt), temperature: r.temperature ?? undefined, humidity: r.humidity ?? undefined })),
+      // DB columns are float32 (`real`): round away representation noise like 55.600004
+      recent.data.map((r) => ({ t: Date.parse(r.recordedAt), temperature: round3(r.temperature), humidity: round3(r.humidity) })),
     );
   }, [id, recent.data]);
   const t = d?.telemetry;
@@ -203,13 +216,33 @@ export default function LiveDevicePage() {
               <RealtimeChart title="Temperature" seriesName="Temperature, °C" samples={d?.history ?? []} field="temperature" digits={DECIMALS} />
             </div>
             <div className="h-[340px]">
-              <NeonBarGauge label="Temperature °C" value={t?.temperature} min={-40} max={d?.sensorType === 'DHT22' ? 80 : 125} fill={['#c084fc', '#f0abfc']} digits={DECIMALS} />
+              <NeonBarGauge
+                label="Temperature °C"
+                value={t?.temperature}
+                min={-40}
+                max={d?.sensorType === 'DHT22' ? 80 : 125}
+                minSpan={4}
+                history={recentValues(d, 'temperature', now)}
+                updatedAt={d?.telemetryAt}
+                fill={['#c084fc', '#f0abfc']}
+                digits={DECIMALS}
+              />
             </div>
             <div className="h-[340px]">
               <RealtimeChart title="Humidity Level" seriesName="Humidity, %" samples={d?.history ?? []} field="humidity" digits={DECIMALS} />
             </div>
             <div className="h-[340px]">
-              <NeonBarGauge label="Humidity %" value={t?.humidity} min={0} max={100} fill={['#2563eb', '#60a5fa']} digits={DECIMALS} />
+              <NeonBarGauge
+                label="Humidity %"
+                value={t?.humidity}
+                min={0}
+                max={100}
+                minSpan={6}
+                history={recentValues(d, 'humidity', now)}
+                updatedAt={d?.telemetryAt}
+                fill={['#2563eb', '#60a5fa']}
+                digits={DECIMALS}
+              />
             </div>
           </section>
         </>
@@ -298,9 +331,14 @@ export default function LiveDevicePage() {
             <h2 className="card-title flex items-center gap-2"><MapPin className="h-4 w-4 text-brand-300" /> Location & network</h2>
             {loc?.country && <span className="text-xs text-slate-500">{loc.country}</span>}
           </div>
-          <div className="flex flex-1 items-center gap-5 p-5">
+          <div className="flex flex-1 flex-col gap-3 px-5 pb-5 pt-4">
+            {/* HUD read-out: reserved row, so it never overlaps the globe or the details */}
+            <div className="flex min-h-[48px] items-start">
+              <ScanReadout locked={locked && !!marker} name={record?.name || id || 'Device'} active={!!marker} offline={hasCoords && !deviceLive} />
+            </div>
+            <div className="flex flex-1 items-center gap-5">
             <div className="h-32 w-32 shrink-0">
-              <CountryGlobe country={loc?.country} size={160} marker={marker} markerLabel={record?.name || id} />
+              <CountryGlobe country={loc?.country} size={160} marker={marker} onLockChange={setLocked} />
             </div>
             <dl className="min-w-0 flex-1 space-y-2.5 text-sm">
               <div>
@@ -316,6 +354,7 @@ export default function LiveDevicePage() {
                 <dd><CopyText value={loc?.local_ip} /></dd>
               </div>
             </dl>
+            </div>
           </div>
         </div>
       </section>
@@ -326,26 +365,7 @@ export default function LiveDevicePage() {
           { key: 'temperature' as const, title: 'Temperature', icon: Thermometer, iconTone: 'text-orange-300', unit: '°C', value: t?.temperature, min: 0, max: 50, ticks: [0, 10, 20, 30, 40, 50], stops: ['#3b82f6', '#2dd4bf', '#e9c46a', '#f43f5e'], s: tempStats, spark: '#e9c46a' },
           { key: 'humidity' as const, title: 'Humidity', icon: Droplets, iconTone: 'text-sky-300', unit: '% RH', value: t?.humidity, min: 0, max: 100, ticks: [0, 25, 50, 75, 100], stops: ['#e9c46a', '#2dd4bf', '#3b82f6'], s: humStats, spark: '#3b82f6' },
         ].map((g) => (
-          <div key={g.key} className="card">
-            <div className="card-header">
-              <h2 className="card-title flex items-center gap-2"><g.icon className={clsx('h-4 w-4', g.iconTone)} /> {g.title}</h2>
-              <Pill tone={tele.tone} pulse={tele.tone === 'good'}>{tele.label}</Pill>
-            </div>
-            <div className="px-5 pt-3">
-              <div className="mx-auto h-44 max-w-[260px]">
-                <ArcGauge value={g.value} min={g.min} max={g.max} unit={g.unit} ticks={g.ticks} stops={g.stops} digits={DECIMALS} />
-              </div>
-              <Sparkline samples={d?.history ?? []} field={g.key} color={g.spark} />
-              <dl className="grid grid-cols-3 border-t border-white/[0.06] py-3 text-center text-xs">
-                {(['min', 'avg', 'max'] as const).map((k) => (
-                  <div key={k}>
-                    <dt className="uppercase tracking-wider text-slate-500">{k}</dt>
-                    <dd className="mt-0.5 font-mono tabular-nums text-slate-200">{g.s ? g.s[k].toFixed(DECIMALS) : '—'}</dd>
-                  </div>
-                ))}
-              </dl>
-            </div>
-          </div>
+          <ClimateCard key={g.key} g={g} tele={tele} samples={d?.history ?? []} />
         ))}
 
         <div className="card md:col-span-2 xl:col-span-1">
@@ -456,6 +476,69 @@ export default function LiveDevicePage() {
 
       {/* ---------------- Message stream ---------------- */}
       <MessageStream entries={feed.log} now={now} />
+    </div>
+  );
+}
+
+interface ClimateSpec {
+  key: 'temperature' | 'humidity';
+  title: string;
+  icon: React.ElementType;
+  iconTone: string;
+  unit: string;
+  value?: number;
+  min: number;
+  max: number;
+  ticks: number[];
+  stops: string[];
+  s: { min: number; max: number; avg: number } | null;
+  spark: string;
+}
+
+/** Temperature / humidity card. Full screen swaps the sparkline for a large session chart beside the dial. */
+function ClimateCard({ g, tele, samples }: { g: ClimateSpec; tele: { label: string; tone: Tone }; samples: Sample[] }) {
+  const fs = useFullscreen<HTMLDivElement>();
+  const statsRow = (
+    <dl className={clsx('grid grid-cols-3 text-center', fs.full ? 'gap-4 text-sm' : 'border-t border-white/[0.06] py-3 text-xs')}>
+      {(['min', 'avg', 'max'] as const).map((k) => (
+        <div key={k} className={fs.full ? 'rounded-xl border border-white/[0.06] bg-white/[0.02] py-3' : undefined}>
+          <dt className="uppercase tracking-wider text-slate-500">{k}</dt>
+          <dd className={clsx('mt-0.5 font-mono tabular-nums text-slate-200', fs.full && 'text-xl')}>{g.s ? g.s[k].toFixed(DECIMALS) : '—'}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+  return (
+    <div ref={fs.ref} className={clsx('card flex flex-col', fs.full && 'rounded-none border-0 !bg-ink-950')}>
+      <div className="card-header relative pr-12">
+        <h2 className={clsx('card-title flex items-center gap-2', fs.full && 'text-lg')}><g.icon className={clsx('h-4 w-4', g.iconTone)} /> {g.title}</h2>
+        <Pill tone={tele.tone} pulse={tele.tone === 'good'}>{tele.label}</Pill>
+        <FullscreenButton full={fs.full} onClick={fs.toggle} dark />
+      </div>
+      {fs.full ? (
+        <div className="grid flex-1 gap-6 p-6 lg:grid-cols-[minmax(280px,1fr)_3fr]">
+          <div className="flex flex-col justify-center gap-6">
+            <div className="mx-auto aspect-[200/170] w-full max-w-[420px]">
+              <ArcGauge value={g.value} min={g.min} max={g.max} unit={g.unit} ticks={g.ticks} stops={g.stops} digits={DECIMALS} />
+            </div>
+            {statsRow}
+          </div>
+          <div className="flex min-h-[320px] flex-col rounded-xl border border-white/[0.06] bg-white/[0.015] p-3">
+            <p className="px-2 pt-1 text-xs text-slate-400">This session · up to the last 30 minutes · gaps show when the device was offline</p>
+            <div className="flex-1">
+              <RealtimeChart title={g.title} seriesName={`${g.title}, ${g.unit}`} samples={samples} field={g.key} color={g.spark} windowMs={30 * 60_000} digits={DECIMALS} dark framed={false} />
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="px-5 pt-3">
+          <div className="mx-auto h-44 max-w-[260px]">
+            <ArcGauge value={g.value} min={g.min} max={g.max} unit={g.unit} ticks={g.ticks} stops={g.stops} digits={DECIMALS} />
+          </div>
+          <Sparkline samples={samples} field={g.key} color={g.spark} />
+          {statsRow}
+        </div>
+      )}
     </div>
   );
 }
