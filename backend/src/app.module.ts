@@ -13,6 +13,7 @@ import { DeviceControlModule } from './device-control/device-control.module';
 import { DevicesModule } from './devices/devices.module';
 import { HealthModule } from './health/health.module';
 import { MqttModule } from './mqtt/mqtt.module';
+import { SerialConsoleModule } from './serial-console/serial-console.module';
 import { TelemetryModule } from './telemetry/telemetry.module';
 import { UsersModule } from './users/users.module';
 
@@ -45,6 +46,7 @@ import { UsersModule } from './users/users.module';
     HealthModule,
     MqttModule,
     DeviceControlModule,
+    SerialConsoleModule,
   ],
   providers: [
     { provide: APP_GUARD, useClass: ThrottlerGuard },

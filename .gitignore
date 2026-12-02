@@ -16,3 +16,6 @@ next-env.d.ts
 .vscode/
 .idea/
 *.log
+
+# Local tool environments (mpremote)
+backend/tools/.venv/

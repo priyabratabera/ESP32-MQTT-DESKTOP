@@ -50,7 +50,17 @@ export const LEDS = [
 ] as const;
 export type LedId = (typeof LEDS)[number]['id'];
 
-export type Switch = { state: 'on' | 'off' | 'unknown'; pending: boolean; error?: string };
+/** `explicit`: the state was confirmed by a command, an ack or an ON/OFF status (not inferred from activity). */
+export type Switch = { state: 'on' | 'off' | 'unknown'; pending: boolean; error?: string; explicit?: boolean };
+
+/**
+ * A device that is online and reporting is on — unless it was explicitly switched off (heartbeats keep
+ * arriving after TURN_OFF, so they must not flip it back) or a command is in flight.
+ */
+function inferOn(p: Switch): Switch {
+  if (p.pending || (p.explicit && p.state === 'off')) return p;
+  return p.state === 'on' ? p : { state: 'on', pending: false };
+}
 export type BrokerState = 'not_configured' | 'connecting' | 'connected' | 'disconnected';
 export type LinkState = 'connecting' | 'connected' | 'reconnecting' | 'disconnected' | 'error' | 'disabled';
 export type SocketState = 'idle' | 'connecting' | 'connected' | 'error';
@@ -169,7 +179,7 @@ function ingest(topic: string, payload: unknown, receivedAt: number = Date.now()
     const power = cmd === 'TURN_ON' ? 'on' : cmd === 'TURN_OFF' ? 'off' : null;
     emit({
       ...S(),
-      ...(!echo && power && !failed ? upsert(deviceId, (d) => ({ ...d, power: { state: power, pending: false } })) : {}),
+      ...(!echo && power && !failed ? upsert(deviceId, (d) => ({ ...d, power: { state: power, pending: false, explicit: true } })) : {}),
       log: log({ kind: 'command', topic, deviceId, payload, note: echo ? 'Delivered via broker' : failed ? 'Device reported failure' : 'Device acknowledged' }, receivedAt),
     });
     return;
@@ -188,12 +198,12 @@ function ingest(topic: string, payload: unknown, receivedAt: number = Date.now()
         deviceTimestamp: isNum(s.timestamp) ? s.timestamp : d.deviceTimestamp,
         power:
           upper === 'STANDBY' || upper === 'OFF' || upper === 'POWER_OFF'
-            ? { state: 'off', pending: false }
+            ? { state: 'off', pending: false, explicit: true }
             : upper === 'ON' || upper === 'POWER_ON' || upper === 'ACTIVE'
-              ? { state: 'on', pending: false }
+              ? { state: 'on', pending: false, explicit: true }
               : upper === 'OFFLINE' || upper === 'DISCONNECTED'
                 ? { state: 'unknown', pending: false }
-                : d.power,
+                : inferOn(d.power), // ONLINE / heartbeat
       })),
       log: log({ kind: 'status', topic, deviceId, payload }, receivedAt),
     });
@@ -209,6 +219,7 @@ function ingest(topic: string, payload: unknown, receivedAt: number = Date.now()
         sensorType: t.sensor_type ?? d.sensorType,
         telemetry: { ...d.telemetry, ...t, location: { ...d.telemetry?.location, ...t.location } },
         telemetryAt: now,
+        power: inferOn(d.power),
         lastMessageId: isNum(t.message_id) ? t.message_id : d.lastMessageId,
         deviceTimestamp: isNum(t.timestamp) ? t.timestamp : d.deviceTimestamp,
         history: [...d.history, { t: now, temperature: t.temperature, humidity: t.humidity }].slice(-HISTORY_LIMIT),
@@ -233,7 +244,7 @@ async function sendCommand(command: DeviceCommand) {
   try {
     await transport.publish(id, command);
     const on = command.state === 'ON';
-    emit({ ...S(), ...setSwitch({ state: on ? 'on' : 'off', pending: false }) });
+    emit({ ...S(), ...setSwitch({ state: on ? 'on' : 'off', pending: false, explicit: true }) });
   } catch (e) {
     emit({ ...S(), ...setSwitch({ state: current?.state ?? 'unknown', pending: false, error: (e as Error).message }) });
   }

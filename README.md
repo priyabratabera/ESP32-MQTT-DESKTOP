@@ -71,6 +71,9 @@ Open http://localhost:3100 and sign in with the `ADMIN_USERNAME` / `ADMIN_PASSWO
 | GET | `/telemetry/purge-preview?count=&deviceId=` | JWT |
 | POST | `/telemetry/purge-oldest` `{count, deviceId?}`: deletes the N oldest readings | JWT, admin |
 | POST | `/telemetry/ingest` | `X-Device-Key` |
+| POST | `/devices/:id/exec` `{code, timeoutMs?}`: remote REPL over MQTT, waits for the device's reply (504 if none) | JWT, admin |
+| GET | `/serial/ports`: USB serial ports on the API host | JWT, admin |
+| WS | Socket.IO `/serial`: `open {port}`, `input`, `close` → `output`, `status` (runs `mpremote connect <port> repl`) | ticket, admin |
 | GET | `/alerts?status=active\|all`, `/alerts/rules` | JWT |
 | PATCH | `/alerts/:id/acknowledge` | JWT |
 | GET/POST/PATCH/DELETE | `/mqtt/connections[/:id]` | JWT |
@@ -109,3 +112,23 @@ curl -X POST http://localhost:4000/api/v1/telemetry/ingest \
 - Set `DB_SYNC=false` and manage the schema with TypeORM migrations.
 - Serve both apps behind TLS (the session cookie gets `Secure` automatically in production).
 - Use a least-privilege database role instead of `postgres`.
+
+## Device console: remote REPL over Wi-Fi (MQTT)
+
+**Dashboard → Device console → Over Wi-Fi (MQTT)** runs MicroPython code inside the ESP32 without a cable.
+The API publishes `{"device_id","command":"EXEC","code","message_id","source":"dashboard"}` to the device's
+command topic; the firmware handler `firmware/micropython/remote_repl.py` runs it (variables persist between
+commands) and replies on `<base>/repl` with `{"command":"EXEC","message_id","ok","result","output","error","ms"}`.
+Copy `remote_repl.py` to the board and call `remote_repl.handle(client, DEVICE_ID, topic, msg)` first in your
+MQTT callback (see the file's header). Anyone able to publish to the command topic can run code, so keep broker ACLs strict.
+
+## Device console (MicroPython REPL over USB)
+
+**Dashboard → Device console** runs `mpremote connect <port> repl` on the machine that runs the API
+and streams the REPL into the browser (xterm.js). Type in the terminal directly, or use the
+instruction box (Enter sends, Shift+Enter adds a line; multi-line code is sent in paste mode).
+
+- The ESP32 must be plugged into the API host over USB and run MicroPython firmware.
+- One session at a time; it is shared by all admins on the page and closes 1 minute after the last viewer leaves.
+- Admin only. The port must look like `/dev/cu.*`, `/dev/tty.*`, `/dev/ttyUSB*`, `/dev/ttyACM*` or `COM*`; mpremote is started without a shell.
+- Install mpremote once: `cd backend && python3 -m venv tools/.venv && tools/.venv/bin/pip install mpremote`.

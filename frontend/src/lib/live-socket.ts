@@ -15,7 +15,7 @@ interface LiveMessage {
 
 const LIVE_URL = process.env.NEXT_PUBLIC_LIVE_URL ?? 'http://localhost:4000';
 
-async function fetchTicket(): Promise<string> {
+export async function fetchTicket(): Promise<string> {
   const res = await fetch('/api/auth/socket-ticket', { method: 'POST', cache: 'no-store' });
   if (res.status === 401) {
     window.location.href = `/login?next=${encodeURIComponent(window.location.pathname)}&expired=1`;
