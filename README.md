@@ -64,8 +64,12 @@ Open http://localhost:3100 and sign in with the `ADMIN_USERNAME` / `ADMIN_PASSWO
 | GET | `/auth/me` | JWT |
 | GET | `/dashboard/summary` | JWT |
 | GET | `/devices`, `/devices/:id` | JWT |
+| POST | `/devices/:id/on`, `/devices/:id/off` (`:id` = UUID or hardware id) → publishes `{"device_id","command":"TURN_ON"\|"TURN_OFF","message_id","timestamp","source":"dashboard"}` to the command topic, 202 | JWT |
 | GET | `/telemetry/series?range=1h\|6h\|24h\|7d&deviceId=` | JWT |
 | GET | `/telemetry/latest?limit=` | JWT |
+| GET | `/telemetry/storage?deviceId=` (row count, oldest/newest) | JWT |
+| GET | `/telemetry/purge-preview?count=&deviceId=` | JWT |
+| POST | `/telemetry/purge-oldest` `{count, deviceId?}`: deletes the N oldest readings | JWT, admin |
 | POST | `/telemetry/ingest` | `X-Device-Key` |
 | GET | `/alerts?status=active\|all`, `/alerts/rules` | JWT |
 | PATCH | `/alerts/:id/acknowledge` | JWT |

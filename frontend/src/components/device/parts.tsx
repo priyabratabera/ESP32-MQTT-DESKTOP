@@ -544,7 +544,8 @@ export function PowerControl({ sw, disabled, onToggle }: { sw: Switch; disabled:
     <button
       onClick={onToggle}
       disabled={disabled || sw.pending}
-      aria-label={active ? 'Put ESP32 into standby' : 'Wake ESP32'}
+      aria-label={active ? 'Turn device off' : 'Turn device on'}
+      title={sw.error ?? undefined}
       className="group flex flex-col items-center gap-2 disabled:cursor-not-allowed"
     >
       <span
@@ -558,7 +559,9 @@ export function PowerControl({ sw, disabled, onToggle }: { sw: Switch; disabled:
         {active && <span className="absolute inset-0 animate-ping rounded-full border border-brand-400/30" style={{ animationDuration: '2.4s' }} />}
         {sw.pending ? <Loader2 className="h-8 w-8 animate-spin text-brand-300" /> : <Power className={clsx('h-8 w-8', active ? 'text-brand-300' : 'text-slate-400')} />}
       </span>
-      <span className="text-xs font-medium text-slate-300">{sw.state === 'unknown' ? 'Power' : active ? 'Standby' : 'Wake'}</span>
+      <span className="text-xs font-medium text-slate-300">{sw.pending ? 'Sending…' : sw.state === 'unknown' ? 'Turn on' : active ? 'Turn off' : 'Turn on'}</span>
+      <span className={clsx('text-[10px] uppercase tracking-wider', active ? 'text-brand-300' : 'text-slate-500')}>{sw.state === 'unknown' ? 'state unknown' : active ? 'is on' : 'is off'}</span>
+      {sw.error && <span className="max-w-[140px] text-center text-[10px] leading-tight text-rose-300">{sw.error}</span>}
     </button>
   );
 }

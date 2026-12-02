@@ -90,6 +90,8 @@ export function RealtimeChart({
   const chart = useRef<echarts.ECharts | null>(null);
   const latest = useRef(samples);
   latest.current = samples;
+  // shown over the plot when the window holds no readings (device silent / not reporting this metric)
+  const [empty, setEmpty] = useState<string | null>(null);
 
   // init + resize
   useEffect(() => {
@@ -118,6 +120,16 @@ export function RealtimeChart({
         pts.push([s.t, s[field] as number]);
       });
       const axis = niceAxis(raw.map((s) => s[field] as number));
+      const inWindow = raw.some((s) => s.t >= now - windowMs);
+      let msg: string | null = null;
+      if (!inWindow) {
+        const last = [...latest.current].reverse().find((s) => typeof s[field] === 'number');
+        if (last) {
+          const mins = Math.floor((now - last.t) / 60_000);
+          msg = `No new ${field} readings for ${mins >= 1 ? `${mins} min` : `${Math.round((now - last.t) / 1000)} s`}. Last: ${(last[field] as number).toFixed(digits)} at ${hms(last.t)}`;
+        } else msg = `Waiting for the first ${field} reading…`;
+      }
+      setEmpty((prev) => (prev === msg ? prev : msg));
       const ink = dark ? { label: '#94a3b8', axis: 'rgba(148,163,184,.25)', grid: 'rgba(148,163,184,.08)', legend: '#cbd5e1' } : { label: '#64748b', axis: '#cbd5e1', grid: '#eef2f7', legend: '#475569' };
       c.setOption(
         {
@@ -179,8 +191,18 @@ export function RealtimeChart({
     return () => clearInterval(id);
   }, [field, seriesName, color, windowMs, digits, samples, dark]);
 
+  const overlay = empty && (
+    <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-6" role="status">
+      <p className={`max-w-sm rounded-md px-3 py-2 text-center text-[13px] ${dark ? 'bg-ink-900/80 text-slate-300' : 'bg-slate-50 text-slate-600 ring-1 ring-slate-200'}`}>{empty}</p>
+    </div>
+  );
   if (!framed) {
-    return <div ref={chartEl} className="h-full min-h-[220px] w-full" role="img" aria-label={`${title} over the last ${Math.round(windowMs / 60000)} minutes`} />;
+    return (
+      <div className="relative h-full min-h-[220px] w-full">
+        <div ref={chartEl} className="h-full min-h-[220px] w-full" role="img" aria-label={`${title} over the last ${Math.round(windowMs / 60000)} minutes`} />
+        {overlay}
+      </div>
+    );
   }
   return (
     <div ref={fs.ref} className="relative flex h-full flex-col rounded-lg bg-white shadow-sm">
@@ -189,7 +211,10 @@ export function RealtimeChart({
         <h3 className="text-[15px] font-medium text-slate-800">{title}</h3>
         <p className="text-[13px] text-slate-500">Realtime - last {Math.round(windowMs / 60000)} minutes</p>
       </div>
-      <div ref={chartEl} className="min-h-[220px] flex-1" role="img" aria-label={`${title} over the last ${Math.round(windowMs / 60000)} minutes`} />
+      <div className="relative min-h-[220px] flex-1">
+        <div ref={chartEl} className="absolute inset-0" role="img" aria-label={`${title} over the last ${Math.round(windowMs / 60000)} minutes`} />
+        {overlay}
+      </div>
     </div>
   );
 }

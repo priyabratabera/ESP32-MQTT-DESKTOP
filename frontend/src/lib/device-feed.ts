@@ -33,7 +33,7 @@ export interface StatusPayload {
 
 /** Commands the UI emits. Adjust here to match your firmware's command schema. */
 export type DeviceCommand =
-  | { device_id: string; command: 'power'; state: 'ACTIVE' | 'STANDBY' }
+  | { device_id: string; command: 'power'; state: 'ON' | 'OFF' } // → POST /devices/:id/on|off → {"command":"TURN_ON"|"TURN_OFF"}
   | { device_id: string; command: 'led'; led: LedId; state: 'ON' | 'OFF' };
 
 export interface CommandTransport {
@@ -160,6 +160,21 @@ function ingest(topic: string, payload: unknown, receivedAt: number = Date.now()
     if (!seen.includes(deviceId)) emit({ ...S(), seenOnLink: { ...S().seenOnLink, [connectionId]: [...seen, deviceId].slice(-10) } });
   }
 
+  // Commands: our own TURN_ON / TURN_OFF echoed back by the broker (source "dashboard"), or the
+  // device acknowledging one. An ack that is not an error confirms the new power state.
+  if (typeof p.command === 'string') {
+    const cmd = p.command.toUpperCase();
+    const echo = p.source === 'dashboard';
+    const failed = typeof p.status === 'string' && /FAIL|ERROR|REJECT/i.test(p.status);
+    const power = cmd === 'TURN_ON' ? 'on' : cmd === 'TURN_OFF' ? 'off' : null;
+    emit({
+      ...S(),
+      ...(!echo && power && !failed ? upsert(deviceId, (d) => ({ ...d, power: { state: power, pending: false } })) : {}),
+      log: log({ kind: 'command', topic, deviceId, payload, note: echo ? 'Delivered via broker' : failed ? 'Device reported failure' : 'Device acknowledged' }, receivedAt),
+    });
+    return;
+  }
+
   if (typeof p.status === 'string') {
     const s = p as unknown as StatusPayload;
     const upper = s.status.toUpperCase();
@@ -172,9 +187,9 @@ function ingest(topic: string, payload: unknown, receivedAt: number = Date.now()
         lastMessageId: isNum(s.message_id) ? s.message_id : d.lastMessageId,
         deviceTimestamp: isNum(s.timestamp) ? s.timestamp : d.deviceTimestamp,
         power:
-          upper === 'STANDBY'
+          upper === 'STANDBY' || upper === 'OFF' || upper === 'POWER_OFF'
             ? { state: 'off', pending: false }
-            : upper === 'ONLINE' || upper === 'ACTIVE'
+            : upper === 'ON' || upper === 'POWER_ON' || upper === 'ACTIVE'
               ? { state: 'on', pending: false }
               : upper === 'OFFLINE' || upper === 'DISCONNECTED'
                 ? { state: 'unknown', pending: false }
@@ -217,7 +232,7 @@ async function sendCommand(command: DeviceCommand) {
   emit({ ...S(), ...setSwitch({ state: current?.state ?? 'unknown', pending: true }), log: log({ kind: 'command', topic: 'outgoing', deviceId: id, payload: command }) });
   try {
     await transport.publish(id, command);
-    const on = command.state === 'ON' || command.state === 'ACTIVE';
+    const on = command.state === 'ON';
     emit({ ...S(), ...setSwitch({ state: on ? 'on' : 'off', pending: false }) });
   } catch (e) {
     emit({ ...S(), ...setSwitch({ state: current?.state ?? 'unknown', pending: false, error: (e as Error).message }) });

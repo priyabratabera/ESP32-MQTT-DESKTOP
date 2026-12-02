@@ -298,15 +298,33 @@ function renderMoon(ctx: CanvasRenderingContext2D, img: ImageData, g: Geometry, 
 /** One full surface revolution every 20 minutes — slow enough to feel ambient. */
 const ROTATION_RAD_PER_SEC = (Math.PI * 2) / 1200;
 
-export default function Moon({ className, showCaption = true }: { className?: string; showCaption?: boolean }) {
+export default function Moon({
+  className, showCaption = true, phaseDeg, illumination,
+}: {
+  className?: string;
+  showCaption?: boolean;
+  /** Precise phase angle in degrees (0 new → 180 full), e.g. from astronomy-engine. Overrides the built-in estimate. */
+  phaseDeg?: number;
+  illumination?: number;
+}) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [phase, setPhase] = useState<MoonPhase | null>(null);
 
   useEffect(() => {
+    if (phaseDeg !== undefined) {
+      const base = moonPhase();
+      // keep the rendered phase stable: only update when it moves by > 0.2°
+      setPhase((p) =>
+        p && Math.abs(p.angle - (phaseDeg * Math.PI) / 180) < 0.0035
+          ? p
+          : { ...base, angle: (phaseDeg * Math.PI) / 180, fraction: phaseDeg / 360, illumination: illumination ?? (1 - Math.cos((phaseDeg * Math.PI) / 180)) / 2, waxing: phaseDeg < 180 },
+      );
+      return;
+    }
     setPhase(moonPhase());
     const id = setInterval(() => setPhase(moonPhase()), 60_000);
     return () => clearInterval(id);
-  }, []);
+  }, [phaseDeg, illumination]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -368,42 +386,6 @@ export default function Moon({ className, showCaption = true }: { className?: st
           {phase.name} · {Math.round(phase.illumination * 100)}% lit
         </p>
       )}
-    </div>
-  );
-}
-
-/**
- * Places the Moon on an arc across the upper sky. Horizontal position follows the lunar month
- * (new → full → new moves it left → right) and it rides highest at full moon.
- * The observer-specific altitude/azimuth would need the viewer's location, which a login page shouldn't ask for.
- */
-export function PlacedMoon() {
-  const [pos, setPos] = useState<{ t: number; lift: number } | null>(null);
-
-  useEffect(() => {
-    const update = () => {
-      const p = moonPhase();
-      setPos({ t: p.fraction, lift: Math.sin(Math.PI * p.fraction) });
-    };
-    update();
-    const id = setInterval(update, 60_000);
-    return () => clearInterval(id);
-  }, []);
-
-  if (!pos) return null;
-  const vars = {
-    '--moon-x-sm': `${66 + pos.t * 22}%`,
-    '--moon-y-sm': `${30 - pos.lift * 12}px`,
-    '--moon-x-lg': `${78 + pos.t * 12}%`,
-    '--moon-y-lg': `${128 - pos.lift * 64}px`,
-  } as React.CSSProperties;
-
-  return (
-    <div
-      className="pointer-events-none absolute left-[var(--moon-x-sm)] top-[var(--moon-y-sm)] z-0 w-[84px] -translate-x-1/2 sm:w-[120px] lg:left-[var(--moon-x-lg)] lg:top-[var(--moon-y-lg)] lg:w-[clamp(130px,10vw,184px)]"
-      style={vars}
-    >
-      <Moon className="animate-fade-up" />
     </div>
   );
 }

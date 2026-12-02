@@ -320,7 +320,7 @@ export default function LiveDevicePage() {
               <PowerControl
                 sw={d?.power ?? { state: 'unknown', pending: false }}
                 disabled={controlsDisabled}
-                onToggle={() => d && deviceFeed.sendCommand({ device_id: d.deviceId, command: 'power', state: d.power.state === 'on' ? 'STANDBY' : 'ACTIVE' })}
+                onToggle={() => d && deviceFeed.sendCommand({ device_id: d.deviceId, command: 'power', state: d.power.state === 'on' ? 'OFF' : 'ON' })}
               />
             </div>
           </div>

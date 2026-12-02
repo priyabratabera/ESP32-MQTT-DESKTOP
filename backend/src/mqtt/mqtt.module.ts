@@ -16,5 +16,6 @@ import { MqttManagerService } from './mqtt-manager.service';
   imports: [TypeOrmModule.forFeature([MqttConnection, Device]), TelemetryModule, AlertsModule, AuthModule],
   controllers: [MqttController],
   providers: [SecretBoxService, GeoService, MqttManagerService, MqttConnectionsService, LiveGateway],
+  exports: [MqttManagerService],
 })
 export class MqttModule {}

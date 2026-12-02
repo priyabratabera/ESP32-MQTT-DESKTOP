@@ -2,9 +2,8 @@ import { Activity, Cpu, Radio, ShieldCheck } from 'lucide-react';
 import type { Metadata } from 'next';
 import { Suspense } from 'react';
 import LoginForm from '@/components/login/LoginForm';
-import { PlacedMoon } from '@/components/login/Moon';
 import NetworkScene from '@/components/login/NetworkScene';
-import SkyBackground from '@/components/login/SkyBackground';
+import LiveSky from '@/components/login/LiveSky';
 import Logo from '@/components/ui/Logo';
 
 export const metadata: Metadata = { title: 'Sign in' };
@@ -33,11 +32,10 @@ export default function LoginPage() {
         />
       </div>
 
-      <SkyBackground />
+      <LiveSky />
 
       {/* Left: interactive scene */}
       <section className="relative flex flex-col px-5 pb-2 pt-6 sm:px-8 lg:min-h-screen lg:flex-1 lg:px-10 lg:py-7 xl:px-16">
-        <PlacedMoon />
         <div className="relative z-10">
           <Logo />
         </div>

@@ -72,14 +72,6 @@ const LINKS: SceneLink[] = [
   { id: 'l-ui', from: 'srv', to: 'lap', d: 'M735 420 C 760 480, 740 520, 712 545', color: C.green, speed: 1.8, label: 'HTTPS' },
 ];
 
-/* deterministic starfield */
-const STARS = Array.from({ length: 90 }, (_, i) => {
-  const r = (n: number) => ((Math.sin(i * 12.9898 + n * 78.233) * 43758.5453) % 1 + 1) % 1;
-  // rounded so server- and client-rendered markup match exactly
-  const q = (n: number) => Math.round(n * 100) / 100;
-  return { x: q(r(1) * W), y: q(r(2) * H * 0.75), s: q(r(3) * 1.3 + 0.3), d: q(r(4) * 4) };
-});
-
 /* ------------------------------------------------------------------ */
 /*  Node details — derived from the topology itself, no invented data  */
 /* ------------------------------------------------------------------ */
@@ -327,13 +319,6 @@ export default function NetworkScene() {
             <path key={l.id} id={`p-${l.id}`} d={l.d} />
           ))}
         </defs>
-
-        {/* Layer 0: stars (far) */}
-        <g style={{ transform: `translate(${tilt.x * -8}px, ${tilt.y * -8}px)`, transition: 'transform .3s ease-out' }}>
-          {STARS.map((s, i) => (
-            <circle key={i} cx={s.x} cy={s.y} r={s.s} fill="#cbd5e1" className="anim-twinkle" style={{ animationDelay: `${s.d}s` }} />
-          ))}
-        </g>
 
         {/* Layer 1: globe + orbit (mid) */}
         <g style={{ transform: `translate(${tilt.x * -16}px, ${tilt.y * -16}px)`, transition: 'transform .3s ease-out' }}>

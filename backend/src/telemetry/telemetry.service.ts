@@ -88,6 +88,46 @@ export class TelemetryService {
     return rows.map((r) => ({ ...r, bucket: new Date(r.bucket).toISOString() }));
   }
 
+  /** Row count and time span of stored readings (optionally for one device). */
+  async storageStats(deviceId?: string) {
+    const [row] = await this.ds.query(
+      `SELECT count(*)::bigint AS total, min(recorded_at) AS oldest, max(recorded_at) AS newest
+       FROM sensor_readings ${deviceId ? 'WHERE device_id = $1' : ''}`,
+      deviceId ? [deviceId] : [],
+    );
+    return { total: Number(row.total), oldest: row.oldest, newest: row.newest };
+  }
+
+  /** What deleting the `count` oldest readings would remove: how many rows and their time span. */
+  async purgePreview(count: number, deviceId?: string) {
+    const [row] = await this.ds.query(
+      `SELECT count(*)::bigint AS rows, min(recorded_at) AS "from", max(recorded_at) AS "to"
+       FROM (SELECT recorded_at FROM sensor_readings ${deviceId ? 'WHERE device_id = $2' : ''}
+             ORDER BY recorded_at ASC, id ASC LIMIT $1) t`,
+      deviceId ? [count, deviceId] : [count],
+    );
+    return { rows: Number(row.rows), from: row.from, to: row.to };
+  }
+
+  /**
+   * Permanently delete the `count` oldest readings (by recorded time, ties broken by id), in one
+   * statement so concurrent inserts of new readings are never touched.
+   */
+  async purgeOldest(count: number, deviceId?: string) {
+    const [row] = await this.ds.query(
+      `WITH victims AS (
+         SELECT id FROM sensor_readings ${deviceId ? 'WHERE device_id = $2' : ''}
+         ORDER BY recorded_at ASC, id ASC LIMIT $1
+       ), del AS (
+         DELETE FROM sensor_readings r USING victims v WHERE r.id = v.id RETURNING r.recorded_at
+       )
+       SELECT count(*)::bigint AS deleted, min(recorded_at) AS "from", max(recorded_at) AS "to" FROM del`,
+      deviceId ? [count, deviceId] : [count],
+    );
+    const after = await this.storageStats(deviceId);
+    return { deleted: Number(row.deleted), from: row.from, to: row.to, remaining: after.total, oldestRemaining: after.oldest };
+  }
+
   async latest(limit: number, deviceId?: string) {
     const rows: Array<Record<string, any>> = await this.ds.query(
       `SELECT r.id, r.temperature, r.humidity, r.pressure, r.co2, r.power_w AS "powerW", r.rssi,

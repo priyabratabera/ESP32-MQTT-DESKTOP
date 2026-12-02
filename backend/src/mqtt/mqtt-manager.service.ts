@@ -35,6 +35,15 @@ interface Link {
   conn: MqttConnection;
   client?: MqttClient;
   info: LinkInfo;
+  /** Recently seen topic+payload → time, to drop copies delivered once per overlapping subscription. */
+  recent?: Map<string, number>;
+}
+
+const DUP_WINDOW_MS = 2000;
+
+/** Command topic template: the configured one, else a subscribed topic ending in /commands (e.g. smartsense/ESP32-001/commands). */
+export function commandTemplate(conn: Pick<MqttConnection, 'commandTopic' | 'topics'>) {
+  return conn.commandTopic || conn.topics.find((t) => /\/commands?$/.test(t) && !/[#+]/.test(t)) || null;
 }
 
 const finite = (v: unknown, min: number, max: number) => (typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max ? v : undefined);
@@ -184,9 +193,10 @@ export class MqttManagerService implements OnApplicationBootstrap, OnModuleDestr
   async publish(hardwareId: string, command: Record<string, unknown>) {
     const link = [...this.links.values()].find((l) => l.info.deviceId === hardwareId);
     if (!link) throw new Error(`No MQTT connection configured for ${hardwareId}`);
-    if (!link.conn.commandTopic) throw new Error('No command topic configured for this device');
+    const template = commandTemplate(link.conn);
+    if (!template) throw new Error('No command topic configured for this device (set one in Device setup)');
     if (!link.client || link.info.state !== 'connected') throw new Error('Broker is not connected');
-    const topic = link.conn.commandTopic.replace(/\{device_id\}/g, hardwareId);
+    const topic = template.replace(/\{device_id\}/g, hardwareId);
     await link.client.publishAsync(topic, JSON.stringify({ device_id: hardwareId, ...command }), { qos: link.conn.qos });
     return { topic };
   }
@@ -222,12 +232,22 @@ export class MqttManagerService implements OnApplicationBootstrap, OnModuleDestr
   }
 
   private emitState(link: Link) {
-    link.info.canCommand = !!link.conn.commandTopic && link.info.state === 'connected';
+    link.info.canCommand = !!commandTemplate(link.conn) && link.info.state === 'connected';
     this.events.emit('state', link.info);
   }
 
   private async handleMessage(link: Link, topic: string, buf: Buffer) {
-    const receivedAt = new Date().toISOString();
+    // Overlapping subscriptions (e.g. "dev/#" and "dev/status") make the broker deliver one publish
+    // several times. Identical topic + payload within a short window is the same message.
+    const now = Date.now();
+    const recent = (link.recent ??= new Map());
+    const key = `${topic}\u0000${buf.toString('base64')}`;
+    const seen = recent.get(key);
+    if (seen !== undefined && now - seen < DUP_WINDOW_MS) return;
+    recent.set(key, now);
+    if (recent.size > 200) for (const [k, t] of recent) if (now - t >= DUP_WINDOW_MS) recent.delete(k);
+
+    const receivedAt = new Date(now).toISOString();
     let payload: unknown;
     let valid = true;
     try {
@@ -259,6 +279,9 @@ export class MqttManagerService implements OnApplicationBootstrap, OnModuleDestr
   private async persist(hardwareId: string, p: Record<string, unknown>) {
     const device = await this.devices.findOne({ where: { hardwareId } });
     if (!device) return;
+
+    // our own commands echoed back (we subscribe to the device's topic tree) and command acks are not device status
+    if (typeof p.command === 'string') return;
 
     if (typeof p.status === 'string') {
       const s = p.status.toUpperCase();

@@ -9,6 +9,7 @@ import { AuthModule } from './auth/auth.module';
 import { JwtAuthGuard } from './auth/jwt-auth.guard';
 import { DashboardModule } from './dashboard/dashboard.module';
 import { DatabaseModule } from './database/database.module';
+import { DeviceControlModule } from './device-control/device-control.module';
 import { DevicesModule } from './devices/devices.module';
 import { HealthModule } from './health/health.module';
 import { MqttModule } from './mqtt/mqtt.module';
@@ -43,6 +44,7 @@ import { UsersModule } from './users/users.module';
     DatabaseModule,
     HealthModule,
     MqttModule,
+    DeviceControlModule,
   ],
   providers: [
     { provide: APP_GUARD, useClass: ThrottlerGuard },

@@ -2,6 +2,7 @@
 
 import { Database, KeyRound, Server, SlidersHorizontal, UserRound } from 'lucide-react';
 import { useCurrentUser } from '@/components/dashboard/Shell';
+import ReadingsCleanup from '@/components/settings/ReadingsCleanup';
 import { PageHeader, Skeleton } from '@/components/ui/primitives';
 import { usePoll } from '@/lib/api';
 import { timeAgo } from '@/lib/format';
@@ -113,6 +114,8 @@ export default function SettingsPage() {
             <pre className="overflow-x-auto rounded-lg border border-white/[0.06] bg-ink-950 p-4 font-mono text-[11.5px] leading-relaxed text-slate-300">{curl}</pre>
           </div>
         </section>
+
+        <ReadingsCleanup isAdmin={user?.role === 'admin'} />
       </div>
     </div>
   );
