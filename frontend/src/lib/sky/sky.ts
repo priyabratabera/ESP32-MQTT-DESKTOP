@@ -20,6 +20,15 @@ export interface Observer {
 }
 
 const LOCATION_KEY = 'so.skyLocation';
+/** Window event fired when the stored observer changes, so the sky and the globe stay in step. */
+export const OBSERVER_EVENT = 'so:observer';
+const announce = () => {
+  try {
+    window.dispatchEvent(new Event(OBSERVER_EVENT));
+  } catch {
+    /* ignore */
+  }
+};
 const DISPLAY_ALIAS: Record<string, string> = { Calcutta: 'Kolkata', Saigon: 'Ho Chi Minh', Katmandu: 'Kathmandu', Rangoon: 'Yangon', Kiev: 'Kyiv', Dacca: 'Dhaka' };
 
 /** Approximate observer from the browser's time zone; falls back to UTC offset → longitude. */
@@ -55,6 +64,7 @@ export function requestPreciseObserver(): Promise<Observer> {
         } catch {
           /* ignore */
         }
+        announce();
         resolve({ lat, lon, source: 'gps', label: 'your location' });
       },
       (e) => reject(new Error(e.code === e.PERMISSION_DENIED ? 'Location permission denied' : 'Could not get your location')),
@@ -69,6 +79,7 @@ export function forgetPreciseObserver() {
   } catch {
     /* ignore */
   }
+  announce();
 }
 
 /* ------------------------------------------------------------------ */

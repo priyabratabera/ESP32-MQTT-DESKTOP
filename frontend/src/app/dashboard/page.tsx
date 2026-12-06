@@ -10,7 +10,7 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   ArcGauge, Bars, CopyText, CountryGlobe, Esp32Board, LedBulb, PowerControl, ScanReadout, Sparkline, Toggle, ago, useNow,
 } from '@/components/device/parts';
-import { FullscreenButton, NeonBarGauge, RealtimeChart, useFullscreen } from '@/components/device/classic';
+import { CombinedRealtimeChart, FullscreenButton, NeonBarGauge, RealtimeChart, useFullscreen } from '@/components/device/classic';
 import IdMismatch from '@/components/setup/IdMismatch';
 import { PageHeader, Segmented } from '@/components/ui/primitives';
 import { api } from '@/lib/api';
@@ -243,6 +243,9 @@ export default function LiveDevicePage() {
                 fill={['#2563eb', '#60a5fa']}
                 digits={DECIMALS}
               />
+            </div>
+            <div className="h-[460px] lg:col-span-2">
+              <CombinedRealtimeChart samples={d?.history ?? []} digits={2} />
             </div>
           </section>
         </>

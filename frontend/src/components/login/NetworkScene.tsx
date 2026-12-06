@@ -244,7 +244,6 @@ export default function NetworkScene() {
   const ref = useRef<HTMLDivElement>(null);
   const [hover, setHover] = useState<string | null>(null);
   const [pinned, setPinned] = useState<string | null>(null);
-  const [tilt, setTilt] = useState({ x: 0, y: 0 });
   const active = pinned ?? hover;
 
   const connected = useMemo(() => {
@@ -261,12 +260,6 @@ export default function NetworkScene() {
     return { ids, links };
   }, [active]);
 
-  function onMove(e: React.MouseEvent) {
-    const r = ref.current?.getBoundingClientRect();
-    if (!r) return;
-    setTilt({ x: (e.clientX - r.left) / r.width - 0.5, y: (e.clientY - r.top) / r.height - 0.5 });
-  }
-
   const activeNode = active ? NODE_BY_ID[active] : null;
 
   return (
@@ -274,11 +267,7 @@ export default function NetworkScene() {
       ref={ref}
       className="relative mx-auto aspect-[9/7] select-none"
       style={{ width: 'min(100%, 900px, max(320px, calc((100vh - 400px) * 9 / 7)))' }}
-      onMouseMove={onMove}
-      onMouseLeave={() => {
-        setTilt({ x: 0, y: 0 });
-        setHover(null);
-      }}
+      onMouseLeave={() => setHover(null)}
       onClick={() => setPinned(null)}
     >
       <svg viewBox={`0 0 ${W} ${H}`} className="h-full w-full overflow-visible" role="img" aria-label="Animated diagram of ESP32 sensors sending data via an edge gateway and satellite to the cloud and an operator laptop">
@@ -321,7 +310,7 @@ export default function NetworkScene() {
         </defs>
 
         {/* Layer 1: globe + orbit (mid) */}
-        <g style={{ transform: `translate(${tilt.x * -16}px, ${tilt.y * -16}px)`, transition: 'transform .3s ease-out' }}>
+        <g>
           <Globe cx={455} cy={430} r={150} />
           <path id="orbit-a" d="M75 300 a380 190 0 1 0 760 0 a380 190 0 1 0 -760 0" fill="none" stroke={C.gold} strokeOpacity=".16" strokeDasharray="3 7" />
           <path id="orbit-b" d="M155 330 a300 250 0 1 0 600 0 a300 250 0 1 0 -600 0" fill="none" stroke={C.teal} strokeOpacity=".1" strokeDasharray="2 9" transform="rotate(-14 455 330)" />
@@ -341,7 +330,7 @@ export default function NetworkScene() {
         </g>
 
         {/* Layer 2: links, packets, nodes (near) */}
-        <g style={{ transform: `translate(${tilt.x * -26}px, ${tilt.y * -26}px)`, transition: 'transform .3s ease-out' }}>
+        <g>
           {LINKS.map((l) => {
             const dim = connected && !connected.links.has(l.id);
             const hi = connected?.links.has(l.id);

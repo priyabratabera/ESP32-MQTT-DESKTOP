@@ -1,14 +1,14 @@
 'use client';
 
 import { LineChart } from 'echarts/charts';
-import { GridComponent, LegendComponent, TooltipComponent } from 'echarts/components';
+import { AxisPointerComponent, GridComponent, LegendComponent, MarkLineComponent, TooltipComponent } from 'echarts/components';
 import * as echarts from 'echarts/core';
 import { CanvasRenderer } from 'echarts/renderers';
 import { Maximize2, Minimize2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { Sample } from '@/lib/device-feed';
 
-echarts.use([LineChart, GridComponent, LegendComponent, TooltipComponent, CanvasRenderer]);
+echarts.use([LineChart, GridComponent, LegendComponent, TooltipComponent, MarkLineComponent, AxisPointerComponent, CanvasRenderer]);
 
 /* ------------------------------------------------------------------ */
 /*  Full-screen helper                                                  */
@@ -214,6 +214,241 @@ export function RealtimeChart({
       <div className="relative min-h-[220px] flex-1">
         <div ref={chartEl} className="absolute inset-0" role="img" aria-label={`${title} over the last ${Math.round(windowMs / 60000)} minutes`} />
         {overlay}
+      </div>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/*  Temperature + humidity together (two linked panels, one time axis) */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Fine-grained y-axis for spotting small changes: the scale hugs the data with a little headroom,
+ * down to the sensor's resolution (DHT22: 0.1 °C / 0.1 %), instead of the usual ±0.5 padding.
+ */
+function fineAxis(values: number[], resolution: number) {
+  if (!values.length) return null;
+  const lo = Math.min(...values);
+  const hi = Math.max(...values);
+  const pad = Math.max(resolution * 1.5, (hi - lo) * 0.12);
+  const span = hi - lo + pad * 2;
+  const step = [0.01, 0.02, 0.05, 0.1, 0.2, 0.25, 0.5, 1, 2, 5, 10, 20].find((st) => span / st <= 6) ?? 50;
+  const min = Math.floor((lo - pad) / step) * step;
+  const max = Math.ceil((hi + pad) / step) * step;
+  const decimals = step < 0.1 ? 2 : step < 1 ? 1 : 0;
+  return { min: +min.toFixed(4), max: +max.toFixed(4), step, decimals };
+}
+
+const COMBINED = [
+  { field: 'temperature' as const, label: 'Temperature', unit: '°C', color: '#d9480f', resolution: 0.1 },
+  { field: 'humidity' as const, label: 'Humidity', unit: '%', color: '#1c7ed6', resolution: 0.1 },
+];
+const WINDOWS = [
+  { ms: 2 * 60_000, label: '2 min' },
+  { ms: 10 * 60_000, label: '10 min' },
+  { ms: 30 * 60_000, label: '30 min' },
+];
+
+interface MetricStats { now: number; min: number; max: number; delta: number }
+
+/**
+ * Temperature and humidity in one chart: two stacked panels that share the time axis and the
+ * hover crosshair, so a change in one can be read against the other at the same moment. Each panel
+ * keeps its own unit and a scale fitted tightly to the data (no dual y-axis on one plot), and every
+ * reading is marked, so even a 0.1 step is visible.
+ */
+export function CombinedRealtimeChart({ samples, digits = 2 }: { samples: Sample[]; digits?: number }) {
+  const fs = useFullscreen<HTMLDivElement>();
+  const chartEl = useRef<HTMLDivElement>(null);
+  const chart = useRef<echarts.ECharts | null>(null);
+  const latest = useRef(samples);
+  latest.current = samples;
+  const [windowMs, setWindowMs] = useState(WINDOWS[1].ms);
+  const [stats, setStats] = useState<Record<string, MetricStats | null>>({});
+  const [empty, setEmpty] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!chartEl.current) return;
+    const c = echarts.init(chartEl.current, undefined, { renderer: 'canvas' });
+    chart.current = c;
+    const ro = new ResizeObserver(() => c.resize());
+    ro.observe(chartEl.current);
+    return () => {
+      ro.disconnect();
+      c.dispose();
+      chart.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    const draw = () => {
+      const c = chart.current;
+      if (!c) return;
+      const now = Date.now();
+      const inRange = latest.current.filter((s) => s.t >= now - windowMs - 5000);
+      const nextStats: Record<string, MetricStats | null> = {};
+
+      const perMetric = COMBINED.map((m) => {
+        const raw = inRange.filter((s) => typeof s[m.field] === 'number');
+        const pts: Array<[number, number | null]> = [];
+        raw.forEach((s, i) => {
+          if (i > 0 && s.t - raw[i - 1].t > GAP_MS) pts.push([s.t - 1, null]);
+          pts.push([s.t, s[m.field] as number]);
+        });
+        const vals = raw.filter((s) => s.t >= now - windowMs).map((s) => s[m.field] as number);
+        nextStats[m.field] = vals.length
+          ? { now: vals[vals.length - 1], min: Math.min(...vals), max: Math.max(...vals), delta: vals[vals.length - 1] - vals[0] }
+          : null;
+        return { m, pts, axis: fineAxis(raw.map((s) => s[m.field] as number), m.resolution) };
+      });
+
+      setStats(nextStats);
+      const msg = Object.values(nextStats).every((s) => !s)
+        ? latest.current.length
+          ? `No readings in the last ${WINDOWS.find((w) => w.ms === windowMs)?.label}. Last at ${hms(latest.current[latest.current.length - 1].t)}`
+          : 'Waiting for the first reading…'
+        : null;
+      setEmpty((prev) => (prev === msg ? prev : msg));
+
+      const ink = { label: '#64748b', axis: '#cbd5e1', grid: '#eef2f7' };
+      c.setOption(
+        {
+          animation: false,
+          axisPointer: { link: [{ xAxisIndex: 'all' }], label: { backgroundColor: '#475569' } },
+          grid: [
+            { left: 64, right: 24, top: 18, height: '38%' },
+            { left: 64, right: 24, bottom: 30, height: '38%' },
+          ],
+          tooltip: {
+            trigger: 'axis',
+            axisPointer: { type: 'line', lineStyle: { color: '#94a3b8', type: 'dashed' } },
+            formatter: (params: unknown) => {
+              const p = (params as Array<{ axisValue: number }>)[0];
+              if (!p) return '';
+              const t = Number(p.axisValue);
+              // nearest reading to the crosshair, so both values come from the same moment
+              let best: Sample | null = null;
+              for (const s of latest.current) if (!best || Math.abs(s.t - t) < Math.abs(best.t - t)) best = s;
+              if (!best || Math.abs(best.t - t) > GAP_MS) return '';
+              const row = (m: (typeof COMBINED)[number]) => {
+                const v = best![m.field];
+                return `<div style="display:flex;gap:8px;align-items:center"><span style="width:10px;height:3px;border-radius:2px;background:${m.color}"></span><span style="color:#475569;min-width:84px">${m.label}</span><b style="font-family:var(--font-mono)">${typeof v === 'number' ? v.toFixed(digits) : '—'}</b> ${m.unit}</div>`;
+              };
+              return `<div style="font:12px var(--font-inter)"><div style="color:#64748b;margin-bottom:4px">${hms(best.t)}</div>${COMBINED.map(row).join('')}</div>`;
+            },
+          },
+          xAxis: perMetric.map((_, i) => ({
+            type: 'time',
+            gridIndex: i,
+            min: now - windowMs,
+            max: now,
+            splitNumber: 5,
+            axisLine: { lineStyle: { color: ink.axis } },
+            axisTick: { show: false },
+            splitLine: { show: true, lineStyle: { color: ink.grid } },
+            axisLabel: { show: i === perMetric.length - 1, color: ink.label, formatter: (v: number) => hms(v), hideOverlap: true },
+          })),
+          yAxis: perMetric.map(({ m, axis }, i) => ({
+            type: 'value',
+            gridIndex: i,
+            name: `${m.label} (${m.unit})`,
+            nameLocation: 'middle',
+            nameGap: 48,
+            nameTextStyle: { color: '#334155', fontSize: 11, fontWeight: 500 },
+            ...(axis ? { min: axis.min, max: axis.max, interval: axis.step } : { scale: true }),
+            axisLine: { show: true, lineStyle: { color: ink.axis } },
+            splitLine: { lineStyle: { color: ink.grid } },
+            axisLabel: { color: ink.label, formatter: (v: number) => v.toFixed(axis?.decimals ?? 1) },
+          })),
+          series: perMetric.map(({ m, pts }, i) => ({
+            name: m.label,
+            type: 'line',
+            xAxisIndex: i,
+            yAxisIndex: i,
+            data: pts,
+            showSymbol: pts.length <= 240,
+            symbol: 'circle',
+            symbolSize: 4,
+            connectNulls: false,
+            lineStyle: { color: m.color, width: 2 },
+            itemStyle: { color: m.color, borderColor: '#fff', borderWidth: 1 },
+            areaStyle: { color: `${m.color}12`, origin: 'start' },
+            markLine: {
+              silent: true,
+              symbol: 'none',
+              lineStyle: { color: m.color, opacity: 0.45, type: 'dashed', width: 1 },
+              label: { color: ink.label, fontSize: 10, position: 'insideEndTop', formatter: (p: { name: string; value: number }) => `${p.name} ${Number(p.value).toFixed(digits)}` },
+              data: pts.some((p) => p[1] !== null) ? [{ type: 'max', name: 'max' }, { type: 'min', name: 'min', label: { position: 'insideEndBottom' } }] : [],
+            },
+          })),
+        },
+        { notMerge: false, lazyUpdate: true },
+      );
+    };
+    draw();
+    const id = setInterval(draw, 1000);
+    return () => clearInterval(id);
+  }, [windowMs, samples, digits]);
+
+  return (
+    <div ref={fs.ref} className="relative flex h-full flex-col rounded-lg bg-white shadow-sm">
+      <FullscreenButton full={fs.full} onClick={fs.toggle} />
+      <div className="flex flex-wrap items-start gap-x-6 gap-y-2 px-5 pr-12 pt-3">
+        <div>
+          <h3 className="text-[15px] font-medium text-slate-800">Temperature &amp; Humidity</h3>
+          <p className="text-[13px] text-slate-500">Realtime · shared time axis · scales fitted to the data so small changes show</p>
+        </div>
+        <div className="flex flex-wrap gap-2" aria-live="polite">
+          {COMBINED.map((m) => {
+            const s = stats[m.field];
+            const sign = s && s.delta > 0 ? '+' : '';
+            return (
+              <div key={m.field} className="rounded-md bg-slate-50 px-3 py-1.5 ring-1 ring-slate-200">
+                <div className="flex items-center gap-1.5 text-[11px] text-slate-500">
+                  <span className="h-[3px] w-3 rounded-full" style={{ background: m.color }} /> {m.label}
+                </div>
+                <div className="font-mono text-[15px] font-semibold tabular-nums text-slate-800">
+                  {s ? s.now.toFixed(digits) : '—'} <span className="text-[11px] font-normal text-slate-500">{m.unit}</span>
+                </div>
+                <div className="font-mono text-[10.5px] tabular-nums text-slate-500">
+                  {s ? (
+                    <>
+                      Δ {sign}{s.delta.toFixed(digits)} · range {(s.max - s.min).toFixed(digits)}
+                    </>
+                  ) : (
+                    'no data'
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+        <div className="ml-auto inline-flex rounded-md bg-slate-100 p-0.5 text-[12px]" role="group" aria-label="Time window">
+          {WINDOWS.map((w) => (
+            <button
+              key={w.ms}
+              onClick={() => setWindowMs(w.ms)}
+              aria-pressed={windowMs === w.ms}
+              className={`rounded px-2.5 py-1 transition ${windowMs === w.ms ? 'bg-white font-medium text-slate-800 shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
+            >
+              {w.label}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="relative min-h-[300px] flex-1">
+        <div
+          ref={chartEl}
+          className="absolute inset-0"
+          role="img"
+          aria-label={`Temperature and humidity over the last ${WINDOWS.find((w) => w.ms === windowMs)?.label}${stats.temperature ? `: temperature ${stats.temperature.now.toFixed(digits)} °C` : ''}${stats.humidity ? `, humidity ${stats.humidity.now.toFixed(digits)} %` : ''}`}
+        />
+        {empty && (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-6" role="status">
+            <p className="max-w-sm rounded-md bg-slate-50 px-3 py-2 text-center text-[13px] text-slate-600 ring-1 ring-slate-200">{empty}</p>
+          </div>
+        )}
       </div>
     </div>
   );
