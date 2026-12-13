@@ -2,7 +2,7 @@
 
 import clsx from 'clsx';
 import {
-  Activity, CircleSlash, Cpu, Droplets, Gauge, Lightbulb, MapPin, Network, Power, Radio, Server, Terminal, Thermometer, Wifi,
+  Activity, CircleSlash, Cpu, Droplets, Gauge, Lightbulb, MapPin, Network, Power, Radio, Repeat, ScanLine, Server, Terminal, Thermometer, Wifi,
 } from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
 import Link from 'next/link';
@@ -11,12 +11,14 @@ import {
   ArcGauge, Bars, CopyText, CountryGlobe, Esp32Board, LedBulb, PowerControl, ScanReadout, Sparkline, Toggle, ago, useNow,
 } from '@/components/device/parts';
 import { CombinedRealtimeChart, FullscreenButton, NeonBarGauge, RealtimeChart, useFullscreen } from '@/components/device/classic';
+import RestartControl from '@/components/device/RestartControl';
+import { useCurrentUser } from '@/components/dashboard/Shell';
 import IdMismatch from '@/components/setup/IdMismatch';
 import { PageHeader, Segmented } from '@/components/ui/primitives';
 import { api } from '@/lib/api';
 import {
   LEDS, STALE_AFTER_MS, brokerSummary, comfortFromDewPoint, deviceFeed, dewPoint, heatIndex, linkFor, signalQuality, useDeviceFeed,
-  type BrokerState, type DeviceState, type LinkState, type LogEntry, type Sample,
+  type BrokerState, type DeviceState, type LedMode, type LinkState, type LogEntry, type Sample, type Switch,
 } from '@/lib/device-feed';
 
 /* ------------------------------------------------------------------ */
@@ -59,7 +61,17 @@ const BROKER: Record<BrokerState, { label: string; tone: Tone }> = {
   disconnected: { label: 'MQTT disconnected', tone: 'bad' },
 };
 
+/** Extra switches beside the LEDs; at most one is on. Both off = MANUAL (each LED follows its own switch). */
+const MODE_CARDS: { mode: Exclude<LedMode, 'MANUAL'>; label: string; icon: typeof Repeat; on: string; off: string }[] = [
+  { mode: 'AUTO', label: 'Auto mode', icon: Repeat, on: 'On · LEDs light in turn', off: 'Off' },
+  { mode: 'SENSOR', label: 'Sensor mode', icon: ScanLine, on: 'On · no sensor logic yet, LEDs off', off: 'Off' },
+];
+
 function telemetryState(d: DeviceState | undefined, now: number): { label: string; tone: Tone } {
+  const fault = d?.sensorFault;
+  if (fault && (!d?.telemetryAt || d.telemetryAt < fault.at)) {
+    return { label: `${fault.sensor ?? 'Sensor'} not responding${fault.failures ? ` · ${fault.failures} failed reads` : ''}`, tone: 'bad' };
+  }
   if (!d?.telemetryAt) return { label: 'Waiting for data', tone: 'muted' };
   return now - d.telemetryAt <= STALE_AFTER_MS ? { label: 'Receiving data', tone: 'good' } : { label: `Stale · ${ago(d.telemetryAt, now)}`, tone: 'warn' };
 }
@@ -96,6 +108,7 @@ function stats(values: number[]) {
 export default function LiveDevicePage() {
   const feed = useDeviceFeed();
   const now = useNow();
+  const isAdmin = useCurrentUser()?.role === 'admin';
   const [selected, setSelected] = useState<string | null>(null);
   const [locked, setLocked] = useState(false);
   // configured devices first, then any other device_id seen on a wildcard topic
@@ -159,6 +172,7 @@ export default function LiveDevicePage() {
   const live = tele.tone === 'good';
   const canCommand = !!link?.canCommand;
   const controlsDisabled = !canCommand || !d;
+  const ledMode = d?.ledMode;
 
   const tempStats = useMemo(() => stats(d?.history.flatMap((s) => (typeof s.temperature === 'number' ? [s.temperature] : [])) ?? []), [d?.history]);
   const humStats = useMemo(() => stats(d?.history.flatMap((s) => (typeof s.humidity === 'number' ? [s.humidity] : [])) ?? []), [d?.history]);
@@ -208,7 +222,10 @@ export default function LiveDevicePage() {
             <Pill tone={statusTone(d?.status)} pulse={statusTone(d?.status) === 'good'}>{d?.status ?? 'No status yet'}</Pill>
             <span className="flex items-center gap-1.5 text-slate-400"><MapPin className="h-3.5 w-3.5" />{loc?.city ? [loc.city, loc.country].filter(Boolean).join(', ') : '—'}</span>
             <span className="text-slate-400">Last message <span className="text-slate-200">{ago(Math.max(d?.telemetryAt ?? 0, d?.statusAt ?? 0) || undefined, now)}</span></span>
-            <span className="ml-auto"><Pill tone={tele.tone} pulse={tele.tone === 'good'}>{tele.label}</Pill></span>
+            <span className="ml-auto flex flex-wrap items-center gap-3">
+              <RestartControl device={d} hardwareId={id} online={deviceLive && !controlsDisabled} isAdmin={isAdmin} compact />
+              <Pill tone={tele.tone} pulse={tele.tone === 'good'}>{tele.label}</Pill>
+            </span>
           </div>
 
           <section className="grid gap-3 rounded-xl bg-[#e7e9ee] p-3 lg:grid-cols-[minmax(0,2.6fr)_minmax(0,1fr)]">
@@ -319,12 +336,13 @@ export default function LiveDevicePage() {
               </dl>
             </div>
 
-            <div className="flex justify-center sm:block">
+            <div className="flex flex-col items-center gap-4">
               <PowerControl
                 sw={d?.power ?? { state: 'unknown', pending: false }}
                 disabled={controlsDisabled}
                 onToggle={() => d && deviceFeed.sendCommand({ device_id: d.deviceId, command: 'power', state: d.power.state === 'on' ? 'OFF' : 'ON' })}
               />
+              <RestartControl device={d} hardwareId={id} online={deviceLive && !controlsDisabled} isAdmin={isAdmin} />
             </div>
           </div>
         </div>
@@ -425,6 +443,7 @@ export default function LiveDevicePage() {
           </div>
           <div className="grid flex-1 auto-rows-fr gap-3 p-5 sm:grid-cols-2">
             {LEDS.map((led) => {
+              const manual = !ledMode || ledMode === 'MANUAL';
               const sw = d?.leds[led.id] ?? { state: 'unknown' as const, pending: false };
               return (
                 <div
@@ -437,17 +456,45 @@ export default function LiveDevicePage() {
                     <p className="font-medium text-slate-100">{led.label}</p>
                     <p className={clsx('text-xs', sw.error ? 'text-rose-300' : 'text-slate-500')}>
                       {sw.error ?? (sw.pending ? 'Sending…' : sw.state === 'on' ? 'On' : sw.state === 'off' ? 'Off' : 'State unknown')}
+                      {!manual && <span className="text-slate-400"> · {ledMode === 'AUTO' ? 'Auto mode' : 'Sensor mode'}</span>}
                     </p>
                   </div>
                   <Toggle
                     sw={sw}
                     label={`${led.label} ${sw.state === 'on' ? 'on' : 'off'}`}
-                    disabled={controlsDisabled}
+                    disabled={controlsDisabled || !manual || !!d?.ledModePending}
                     onChange={(on) => d && deviceFeed.sendCommand({ device_id: d.deviceId, command: 'led', led: led.id, state: on ? 'ON' : 'OFF' })}
                   />
                 </div>
               );
             })}
+            {MODE_CARDS.map((m) => {
+              const active = (d?.ledModePending ?? ledMode) === m.mode;
+              const sw: Switch = { state: ledMode ? (active ? 'on' : 'off') : 'unknown', pending: !!d?.ledModePending };
+              return (
+                <div
+                  key={m.mode}
+                  className={clsx('flex items-center gap-4 rounded-xl border p-4 transition', active ? 'border-brand-400/40 bg-brand-500/[0.06]' : 'border-white/[0.06] bg-white/[0.015]')}
+                >
+                  <span className={clsx('flex h-12 w-9 shrink-0 items-center justify-center', active ? 'text-brand-300' : 'text-slate-500')}>
+                    <m.icon className={clsx('h-7 w-7', active && m.mode === 'AUTO' && 'motion-safe:animate-spin [animation-duration:4s]')} />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <p className="font-medium text-slate-100">{m.label}</p>
+                    <p className="text-xs text-slate-500">
+                      {d?.ledModePending === m.mode ? 'Sending…' : !ledMode ? 'State unknown' : active ? m.on : m.off}
+                    </p>
+                  </div>
+                  <Toggle
+                    sw={sw}
+                    label={`${m.label} ${active ? 'on' : 'off'}`}
+                    disabled={controlsDisabled}
+                    onChange={(on) => d && deviceFeed.sendCommand({ device_id: d.deviceId, command: 'mode', mode: on ? m.mode : 'MANUAL' })}
+                  />
+                </div>
+              );
+            })}
+            {d?.ledModeError && <p className="text-xs text-rose-300 sm:col-span-2">{d.ledModeError}</p>}
           </div>
         </div>
 
@@ -547,7 +594,7 @@ function ClimateCard({ g, tele, samples }: { g: ClimateSpec; tele: { label: stri
 }
 
 function MessageStream({ entries, now }: { entries: LogEntry[]; now: number }) {
-  const KIND: Record<LogEntry['kind'], Tone> = { telemetry: 'info', status: 'good', command: 'warn', rejected: 'bad' };
+  const KIND: Record<LogEntry['kind'], Tone> = { telemetry: 'info', status: 'good', command: 'warn', sensor: 'bad', rejected: 'bad' };
   return (
     <div className="card">
       <div className="card-header">

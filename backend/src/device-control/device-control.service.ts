@@ -5,6 +5,15 @@ import { Device } from '../devices/device.entity';
 import { LiveMessage, MqttManagerService } from '../mqtt/mqtt-manager.service';
 
 export type PowerCommand = 'TURN_ON' | 'TURN_OFF';
+/** Commands the firmware acts on (C++ firmware: main/command_handler.cpp). RESTART reboots the board. */
+export type DeviceCommand = PowerCommand | 'RESTART';
+
+/** LEDs on the board (firmware led_controller): red, green, blue, white. */
+export const LED_NAMES = ['red', 'green', 'blue', 'white'] as const;
+export type LedName = (typeof LED_NAMES)[number];
+/** MANUAL: each LED switched individually (default, all off at boot). AUTO: chase loop. SENSOR: reserved. */
+export const LED_MODES = ['MANUAL', 'AUTO', 'SENSOR'] as const;
+export type LedMode = (typeof LED_MODES)[number];
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -74,7 +83,7 @@ export class DeviceControlService implements OnModuleInit, OnModuleDestroy {
     const r = await reply;
     if (!r) {
       throw new GatewayTimeoutException(
-        `${device.hardwareId} did not reply within ${Math.round(timeoutMs / 1000)} s. The code was published to ${topic}; the device firmware needs the remote REPL handler to run it and reply.`,
+        `${device.hardwareId} did not reply within ${Math.round(timeoutMs / 1000)} s. The code was published to ${topic}; the device must be online and running firmware with the remote console.`,
       );
     }
     return { deviceId: device.id, hardwareId: device.hardwareId, messageId, topic, roundTripMs: Date.now() - started, ...r };
@@ -96,7 +105,7 @@ export class DeviceControlService implements OnModuleInit, OnModuleDestroy {
    * id (e.g. ESP32-001). Resolves once the broker has accepted the publish (QoS ≥ 1: PUBACK) —
    * the device confirms execution separately on its ack / status topic.
    */
-  async sendCommand(id: string, command: PowerCommand, requestedBy?: string) {
+  async sendCommand(id: string, command: DeviceCommand | 'LED' | 'SET_MODE', requestedBy?: string, extra: Record<string, string> = {}) {
     const device = await this.resolve(id);
     const messageId = ++this.seq;
     const sentAt = new Date();
@@ -104,6 +113,7 @@ export class DeviceControlService implements OnModuleInit, OnModuleDestroy {
     try {
       ({ topic } = await this.mqtt.publish(device.hardwareId, {
         command,
+        ...extra,
         message_id: messageId,
         timestamp: Math.floor(sentAt.getTime() / 1000),
         source: 'dashboard',
@@ -111,7 +121,8 @@ export class DeviceControlService implements OnModuleInit, OnModuleDestroy {
     } catch (e) {
       throw this.publishError(e as Error);
     }
-    this.log.log(`${requestedBy ?? 'unknown'} → ${device.hardwareId}: ${command} (message ${messageId}) on ${topic}`);
-    return { accepted: true, deviceId: device.id, hardwareId: device.hardwareId, command, messageId, topic, sentAt: sentAt.toISOString() };
+    const detail = Object.values(extra).join(' ');
+    this.log.log(`${requestedBy ?? 'unknown'} → ${device.hardwareId}: ${command}${detail ? ` ${detail}` : ''} (message ${messageId}) on ${topic}`);
+    return { accepted: true, deviceId: device.id, hardwareId: device.hardwareId, command, ...extra, messageId, topic, sentAt: sentAt.toISOString() };
   }
 }

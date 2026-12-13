@@ -34,7 +34,7 @@ export default function DeviceConsolePage() {
     <div className="space-y-4">
       <PageHeader
         title="Device console"
-        subtitle="Run MicroPython instructions on the ESP32 and see the result."
+        subtitle="Run console commands on the ESP32 and see the result."
         actions={
           <Segmented
             label="Connection"
@@ -48,7 +48,7 @@ export default function DeviceConsolePage() {
         }
       />
       {user && user.role !== 'admin' ? (
-        <p className="card p-6 text-sm text-slate-400">Only administrators can run code on devices.</p>
+        <p className="card p-6 text-sm text-slate-400">Only administrators can run commands on devices.</p>
       ) : mode === 'wifi' ? (
         <RemoteRepl />
       ) : (

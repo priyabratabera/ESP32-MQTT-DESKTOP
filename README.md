@@ -65,6 +65,9 @@ Open http://localhost:3100 and sign in with the `ADMIN_USERNAME` / `ADMIN_PASSWO
 | GET | `/dashboard/summary` | JWT |
 | GET | `/devices`, `/devices/:id` | JWT |
 | POST | `/devices/:id/on`, `/devices/:id/off` (`:id` = UUID or hardware id) → publishes `{"device_id","command":"TURN_ON"\|"TURN_OFF","message_id","timestamp","source":"dashboard"}` to the command topic, 202 | JWT |
+| POST | `/devices/:id/restart` → publishes `{"command":"RESTART",…,"source":"dashboard"}`; the C++ firmware acknowledges on `<base>/ack` (`"status":"SUCCESS"`), publishes OFFLINE, reboots and comes back ONLINE, 202 | JWT, admin |
+| POST | `/devices/:id/leds/:led/on\|off` (`red`, `green`, `blue`, `white`) → `{"command":"LED","led":"white","state":"ON"}`; MANUAL mode only, the firmware rejects it in AUTO / SENSOR mode, 202 | JWT |
+| POST | `/devices/:id/led-mode/manual\|auto\|sensor` → `{"command":"SET_MODE","mode":"AUTO"}`; MANUAL = LEDs follow their switches (default, all off at boot), AUTO = chase loop, SENSOR = reserved (no logic yet). All LEDs go off on a change; the device reports `mode` + `leds` in its heartbeat and acks, 202 | JWT |
 | GET | `/telemetry/series?range=1h\|6h\|24h\|7d&deviceId=` | JWT |
 | GET | `/telemetry/latest?limit=` | JWT |
 | GET | `/telemetry/storage?deviceId=` (row count, oldest/newest) | JWT |

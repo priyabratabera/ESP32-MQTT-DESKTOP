@@ -71,8 +71,12 @@ export function useLiveConnection() {
           await api(`devices/${encodeURIComponent(deviceId)}/${command.state === 'ON' ? 'on' : 'off'}`, { method: 'POST' });
           return;
         }
-        const { device_id: _ignored, ...body } = command;
-        await api('mqtt/commands', { method: 'POST', body: JSON.stringify({ deviceId, command: body }) });
+        const dev = encodeURIComponent(deviceId);
+        if (command.command === 'led') {
+          await api(`devices/${dev}/leds/${command.led}/${command.state === 'ON' ? 'on' : 'off'}`, { method: 'POST' });
+          return;
+        }
+        await api(`devices/${dev}/led-mode/${command.mode.toLowerCase()}`, { method: 'POST' });
       },
     });
 

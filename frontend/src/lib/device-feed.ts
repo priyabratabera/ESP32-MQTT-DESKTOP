@@ -34,7 +34,8 @@ export interface StatusPayload {
 /** Commands the UI emits. Adjust here to match your firmware's command schema. */
 export type DeviceCommand =
   | { device_id: string; command: 'power'; state: 'ON' | 'OFF' } // → POST /devices/:id/on|off → {"command":"TURN_ON"|"TURN_OFF"}
-  | { device_id: string; command: 'led'; led: LedId; state: 'ON' | 'OFF' };
+  | { device_id: string; command: 'led'; led: LedId; state: 'ON' | 'OFF' } // → POST /devices/:id/leds/:led/on|off → {"command":"LED",…}
+  | { device_id: string; command: 'mode'; mode: LedMode }; // → POST /devices/:id/led-mode/:mode → {"command":"SET_MODE",…}
 
 export interface CommandTransport {
   publish: (deviceId: string, command: DeviceCommand) => void | Promise<void>;
@@ -45,10 +46,20 @@ export interface CommandTransport {
 export const LEDS = [
   { id: 'red', label: 'Red LED', color: '#f43f5e' },
   { id: 'green', label: 'Green LED', color: '#22c55e' },
-  { id: 'blue', label: 'Blue LED', color: '#3b82f6' },
-  { id: 'yellow', label: 'Yellow LED', color: '#facc15' },
+  // Display only: on the board the LED on the firmware's "blue" channel is white and the one on its
+  // "white" channel is blue, so the labels are swapped here. The ids (and the API/firmware) are unchanged.
+  { id: 'blue', label: 'White LED', color: '#f1f5f9' },
+  { id: 'white', label: 'Blue LED', color: '#3b82f6' },
 ] as const;
 export type LedId = (typeof LEDS)[number]['id'];
+
+/**
+ * How the firmware drives the LEDs (reported in every heartbeat and LED ack as "mode"):
+ * MANUAL = each LED follows its switch (default; all off after boot), AUTO = the chase loop,
+ * SENSOR = reserved for sensor-driven lighting (no logic yet).
+ */
+export const LED_MODES = ['MANUAL', 'AUTO', 'SENSOR'] as const;
+export type LedMode = (typeof LED_MODES)[number];
 
 /** `explicit`: the state was confirmed by a command, an ack or an ON/OFF status (not inferred from activity). */
 export type Switch = { state: 'on' | 'off' | 'unknown'; pending: boolean; error?: string; explicit?: boolean };
@@ -94,11 +105,33 @@ export interface DeviceState {
   history: Sample[];
   power: Switch;
   leds: Record<LedId, Switch>;
+  /** When the device last confirmed a RESTART command (it reboots right after). */
+  restartAckAt?: number;
+  /** LED mode as last reported by the device (undefined until the first heartbeat). */
+  ledMode?: LedMode;
+  /** Mode change in flight / its error. */
+  ledModePending?: LedMode;
+  ledModeError?: string;
+  /** The sensor is failing (from SENSOR_ERROR / SENSOR_POWER_CYCLED); cleared by SENSOR_RECOVERED or a reading. */
+  sensorFault?: SensorFault;
+}
+
+export interface SensorFault {
+  /** Error code (e.g. ETIMEDOUT) or event name (SENSOR_POWER_CYCLED). */
+  code: string;
+  detail?: string;
+  sensor?: string;
+  pin?: number;
+  powerPin?: number;
+  failures?: number;
+  powerCycles?: number;
+  since: number;
+  at: number;
 }
 
 export interface LogEntry {
   seq: number;
-  kind: 'telemetry' | 'status' | 'command' | 'rejected';
+  kind: 'telemetry' | 'status' | 'command' | 'sensor' | 'rejected';
   topic: string;
   deviceId?: string;
   receivedAt: number;
@@ -138,7 +171,7 @@ function blankDevice(deviceId: string): DeviceState {
     deviceId,
     history: [],
     power: { ...unknown },
-    leds: { red: { ...unknown }, green: { ...unknown }, blue: { ...unknown }, yellow: { ...unknown } },
+    leds: { red: { ...unknown }, green: { ...unknown }, blue: { ...unknown }, white: { ...unknown } },
   };
 }
 
@@ -154,6 +187,21 @@ function upsert(deviceId: string, patch: (d: DeviceState) => DeviceState) {
     devices: { ...S().devices, [deviceId]: patch(existing) },
     order: S().order.includes(deviceId) ? S().order : [...S().order, deviceId],
   };
+}
+
+/** Apply the "mode" + "leds" the firmware reports (heartbeat, LED / SET_MODE acks). Switches with a command in flight are left alone. */
+function withLedReport(d: DeviceState, p: Record<string, unknown>, error?: string): DeviceState {
+  const mode = typeof p.mode === 'string' && (LED_MODES as readonly string[]).includes(p.mode.toUpperCase()) ? (p.mode.toUpperCase() as LedMode) : undefined;
+  const reported = p.leds && typeof p.leds === 'object' ? (p.leds as Record<string, unknown>) : undefined;
+  if (!mode && !reported) return d;
+  const leds = { ...d.leds };
+  if (reported) {
+    for (const { id } of LEDS) {
+      const v = reported[id];
+      if (typeof v === 'boolean' && !leds[id].pending) leds[id] = { state: v ? 'on' : 'off', pending: false, explicit: true, ...(error ? { error } : {}) };
+    }
+  }
+  return { ...d, leds, ...(mode && !d.ledModePending ? { ledMode: mode } : {}) };
 }
 
 /** Feed one decoded MQTT message into the store. */
@@ -180,6 +228,15 @@ function ingest(topic: string, payload: unknown, receivedAt: number = Date.now()
     emit({
       ...S(),
       ...(!echo && power && !failed ? upsert(deviceId, (d) => ({ ...d, power: { state: power, pending: false, explicit: true } })) : {}),
+      ...(!echo && cmd === 'RESTART' && !failed ? upsert(deviceId, (d) => ({ ...d, status: 'RESTARTING', statusAt: now, restartAckAt: now })) : {}),
+      ...(!echo && (cmd === 'LED' || cmd === 'SET_MODE')
+        ? upsert(deviceId, (d) => {
+            const next = withLedReport(d, p);
+            if (!failed) return { ...next, ledModeError: undefined };
+            const error = typeof p.error === 'string' ? p.error : 'Rejected by the device';
+            return cmd === 'SET_MODE' ? { ...next, ledModeError: error } : next;
+          })
+        : {}),
       log: log({ kind: 'command', topic, deviceId, payload, note: echo ? 'Delivered via broker' : failed ? 'Device reported failure' : 'Device acknowledged' }, receivedAt),
     });
     return;
@@ -194,6 +251,7 @@ function ingest(topic: string, payload: unknown, receivedAt: number = Date.now()
         ...d,
         status: upper,
         statusAt: now,
+        ...withLedReport(d, p),
         lastMessageId: isNum(s.message_id) ? s.message_id : d.lastMessageId,
         deviceTimestamp: isNum(s.timestamp) ? s.timestamp : d.deviceTimestamp,
         power:
@@ -210,6 +268,47 @@ function ingest(topic: string, payload: unknown, receivedAt: number = Date.now()
     return;
   }
 
+  // Sensor health from the firmware's errors topic: {error, detail, failures} on a failed read,
+  // {event: SENSOR_POWER_CYCLED, power_pin, power_cycles} after switching the sensor off and on,
+  // {event: SENSOR_RECOVERED} when readings work again.
+  if (typeof p.event === 'string' || typeof p.error === 'string') {
+    const event = typeof p.event === 'string' ? p.event.toUpperCase() : null;
+    const recovered = event === 'SENSOR_RECOVERED';
+    const num = (k: string) => (isNum(p[k]) ? (p[k] as number) : undefined);
+    const str = (k: string) => (typeof p[k] === 'string' ? (p[k] as string) : undefined);
+    const note = recovered
+      ? 'Sensor recovered'
+      : event === 'SENSOR_POWER_CYCLED'
+        ? `Sensor not responding: switched its power (GPIO ${num('power_pin') ?? '?'}) off and on · ${num('failures') ?? '?'} failed reads`
+        : event
+          ? `Device event ${event}`
+          : `Sensor read failed: ${str('error')}${str('detail') ? ` (${str('detail')})` : ''}`;
+    emit({
+      ...S(),
+      ...upsert(deviceId, (d) => {
+        if (recovered) return { ...d, sensorFault: undefined };
+        if (!event && !str('error')) return d;
+        const prev = d.sensorFault;
+        return {
+          ...d,
+          sensorFault: {
+            code: event ?? str('error')!,
+            detail: str('detail') ?? prev?.detail,
+            sensor: str('sensor') ?? prev?.sensor,
+            pin: num('pin') ?? prev?.pin,
+            powerPin: num('power_pin') ?? prev?.powerPin,
+            failures: num('failures') ?? prev?.failures,
+            powerCycles: num('power_cycles') ?? prev?.powerCycles,
+            since: prev?.since ?? now,
+            at: now,
+          },
+        };
+      }),
+      log: log({ kind: recovered ? 'status' : 'sensor', topic, deviceId, payload, note }, receivedAt),
+    });
+    return;
+  }
+
   if (isNum(p.temperature) || isNum(p.humidity)) {
     const t = p as unknown as TelemetryPayload;
     emit({
@@ -219,6 +318,9 @@ function ingest(topic: string, payload: unknown, receivedAt: number = Date.now()
         sensorType: t.sensor_type ?? d.sensorType,
         telemetry: { ...d.telemetry, ...t, location: { ...d.telemetry?.location, ...t.location } },
         telemetryAt: now,
+        sensorFault: undefined,
+        // readings after a reboot mean it is back, even if the firmware sends no ONLINE status
+        ...(d.status === 'RESTARTING' && now - (d.restartAckAt ?? 0) > 3000 ? { status: 'ONLINE', statusAt: now } : {}),
         power: inferOn(d.power),
         lastMessageId: isNum(t.message_id) ? t.message_id : d.lastMessageId,
         deviceTimestamp: isNum(t.timestamp) ? t.timestamp : d.deviceTimestamp,
@@ -234,6 +336,20 @@ function ingest(topic: string, payload: unknown, receivedAt: number = Date.now()
 
 async function sendCommand(command: DeviceCommand) {
   const id = command.device_id;
+  if (command.command === 'mode') {
+    if (!transport) return;
+    const { mode } = command;
+    emit({ ...S(), ...upsert(id, (d) => ({ ...d, ledModePending: mode, ledModeError: undefined })), log: log({ kind: 'command', topic: 'outgoing', deviceId: id, payload: command }) });
+    try {
+      await transport.publish(id, command);
+      // the firmware turns every LED off on a mode change; AUTO then lights them in turn (next heartbeat shows it)
+      const off: Switch = { state: 'off', pending: false, explicit: true };
+      emit({ ...S(), ...upsert(id, (d) => ({ ...d, ledMode: mode, ledModePending: undefined, leds: { red: off, green: off, blue: off, white: off } })) });
+    } catch (e) {
+      emit({ ...S(), ...upsert(id, (d) => ({ ...d, ledModePending: undefined, ledModeError: (e as Error).message })) });
+    }
+    return;
+  }
   const key = command.command === 'power' ? 'power' : command.led;
   const setSwitch = (s: Switch) =>
     upsert(id, (d) => (key === 'power' ? { ...d, power: s } : { ...d, leds: { ...d.leds, [key]: s } }));

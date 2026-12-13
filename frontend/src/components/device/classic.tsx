@@ -147,9 +147,12 @@ export function RealtimeChart({
             trigger: 'axis',
             axisPointer: { type: 'line', lineStyle: { color: '#94a3b8', type: 'dashed' } },
             formatter: (params: unknown) => {
-              const p = (params as Array<{ value: [number, number | null] }>)[0];
-              if (!p || p.value[1] === null) return '';
-              return `<div style="font:12px var(--font-inter)"><div style="color:#64748b">${hms(p.value[0])}</div><b style="font-family:var(--font-mono)">${p.value[1].toFixed(digits)}</b> ${seriesName.split(',')[1] ?? ''}</div>`;
+              // ECharts may pass a single object or an array, and an entry without a value
+              // (e.g. when the tooltip refreshes during a redraw over an empty spot)
+              const list = (Array.isArray(params) ? params : [params]) as Array<{ value?: unknown } | undefined>;
+              const v = list[0]?.value;
+              if (!Array.isArray(v) || typeof v[0] !== 'number' || typeof v[1] !== 'number') return '';
+              return `<div style="font:12px var(--font-inter)"><div style="color:#64748b">${hms(v[0])}</div><b style="font-family:var(--font-mono)">${v[1].toFixed(digits)}</b> ${seriesName.split(',')[1] ?? ''}</div>`;
             },
           },
           xAxis: {

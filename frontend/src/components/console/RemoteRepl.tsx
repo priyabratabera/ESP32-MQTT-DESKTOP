@@ -10,14 +10,18 @@ interface Conn { id: string; device: { id: string; hardwareId: string; name: str
 interface ExecResult { messageId: number; topic: string; roundTripMs: number; ok: boolean; output: string; result: string | null; error: string | null; ms: number | null }
 interface Entry { id: number; device: string; code: string; at: Date; pending: boolean; res?: ExecResult; fail?: string }
 
+/** Commands understood by the C++ firmware's remote console (main/remote_console.cpp). */
 export const SNIPPETS: Array<{ label: string; code: string }> = [
-  { label: 'Firmware', code: 'import os; os.uname()' },
-  { label: 'Files', code: 'import os; os.listdir()' },
-  { label: 'Free memory', code: 'import gc; gc.collect(); gc.mem_free()' },
-  { label: 'CPU MHz', code: 'import machine; machine.freq() // 1_000_000' },
-  { label: 'Wi-Fi config', code: 'import network; network.WLAN(network.STA_IF).ifconfig()' },
-  { label: 'Uptime (s)', code: 'import time; time.ticks_ms() // 1000' },
-  { label: 'Unique ID', code: 'import machine, binascii; binascii.hexlify(machine.unique_id())' },
+  { label: 'Help', code: 'help' },
+  { label: 'Read sensor', code: 'sensor.read_data()' },
+  { label: 'Sensor error', code: 'sensor.last_error' },
+  { label: 'Wi-Fi info', code: 'wifi.get_network_info()' },
+  { label: 'Signal (dBm)', code: 'wifi.get_signal_strength()' },
+  { label: 'IP address', code: 'wifi.get_ip()' },
+  { label: 'Location', code: 'location.get_location()' },
+  { label: 'Free memory', code: 'gc.mem_free()' },
+  { label: 'Uptime (s)', code: 'uptime' },
+  { label: 'Power state', code: 'commands.power_on' },
 ];
 
 const HISTORY_KEY = 'so.replHistory';
@@ -40,8 +44,8 @@ function save(key: string, v: unknown) {
 }
 
 /**
- * Remote REPL over MQTT: code typed here is published to the device's command topic as
- * {"command":"EXEC","code":…}; the firmware's remote_repl handler runs it and replies on <base>/repl.
+ * Remote console over MQTT: the command typed here is published to the device's command topic as
+ * {"command":"EXEC","code":…}; the C++ firmware's remote console runs it and replies on <base>/repl.
  */
 export default function RemoteRepl() {
   const [device, setDevice] = useState('');
@@ -131,10 +135,10 @@ export default function RemoteRepl() {
           </span>
         </div>
         <p className="mt-3 text-xs leading-relaxed text-slate-500">
-          Code is published to the device&apos;s command topic as{' '}
-          <code className="rounded bg-white/5 px-1 font-mono text-slate-300">{'{"command":"EXEC","code":"…"}'}</code> and runs inside the ESP32. The firmware must include{' '}
-          <code className="rounded bg-white/5 px-1 font-mono text-slate-300">firmware/micropython/remote_repl.py</code>, which replies on{' '}
-          <code className="rounded bg-white/5 px-1 font-mono text-slate-300">…/repl</code>. Variables persist between commands, like a normal REPL.
+          Commands are published to the device&apos;s command topic as{' '}
+          <code className="rounded bg-white/5 px-1 font-mono text-slate-300">{'{"command":"EXEC","code":"…"}'}</code>. The ESP32&apos;s C++ firmware runs them in its remote console and replies on{' '}
+          <code className="rounded bg-white/5 px-1 font-mono text-slate-300">…/repl</code>. It understands a fixed set of commands (not Python): send{' '}
+          <code className="rounded bg-white/5 px-1 font-mono text-slate-300">help</code> for the list.
         </p>
       </section>
 
@@ -146,7 +150,7 @@ export default function RemoteRepl() {
           </button>
         </div>
         <div className="h-[420px] overflow-y-auto bg-[#050a14] px-4 py-3 font-mono text-[13px] leading-relaxed" role="log" aria-live="polite" aria-label="Remote REPL output">
-          {entries.length === 0 && <p className="text-slate-500">Send a Python instruction below — it runs on the device and the result appears here.</p>}
+          {entries.length === 0 && <p className="text-slate-500">Send a console command below (try help) — it runs on the device and the result appears here.</p>}
           {entries.map((e) => (
             <div key={e.id} className="mb-3">
               <div className="flex items-start gap-2">
@@ -174,12 +178,12 @@ export default function RemoteRepl() {
 
         <div className="border-t border-white/[0.06] p-3">
           <div className="flex gap-2">
-            <label htmlFor="remote-instruction" className="sr-only">Python instruction</label>
+            <label htmlFor="remote-instruction" className="sr-only">Console command</label>
             <textarea
               id="remote-instruction"
               rows={code.includes('\n') ? Math.min(8, code.split('\n').length) : 1}
               className="input resize-none font-mono"
-              placeholder={ready ? 'Python to run on the device, e.g. print("hello")  ·  Enter to send · Shift+Enter new line · ↑ history' : 'The device\'s broker connection must be up to send code'}
+              placeholder={ready ? 'Console command, e.g. sensor.read_data()  ·  help for the list · Enter to send · ↑ history' : 'The device\'s broker connection must be up to send commands'}
               value={code}
               onChange={(e) => setCode(e.target.value)}
               onKeyDown={onKey}
@@ -203,7 +207,7 @@ export default function RemoteRepl() {
               </button>
             ))}
           </div>
-          <p className="mt-2 text-[11px] text-slate-500">Code runs on the device&apos;s main loop — a long or blocking snippet pauses telemetry until it finishes. Replies time out after 15 s.</p>
+          <p className="mt-2 text-[11px] text-slate-500">Use the Restart device button on the dashboard to reboot (it asks for confirmation). Replies time out after 15 s.</p>
         </div>
       </section>
     </div>
