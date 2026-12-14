@@ -1,6 +1,7 @@
-import { BadRequestException, Body, Controller, ForbiddenException, HttpCode, Param, Post } from '@nestjs/common';
+import { BadRequestException, Body, Controller, ForbiddenException, HttpCode, Param, Post, Put } from '@nestjs/common';
 import { AuthUser, CurrentUser } from '../common/current-user.decorator';
 import { DeviceControlService, LED_MODES, LED_NAMES, LedMode, LedName } from './device-control.service';
+import { BenchmarksDto } from './dto/benchmarks.dto';
 import { ExecDto } from './dto/exec.dto';
 
 /** Power control and restart. `:id` is the device UUID or hardware id (e.g. ESP32-001). */
@@ -41,6 +42,17 @@ export class DeviceControlController {
     const m = mode.toUpperCase() as LedMode;
     if (!LED_MODES.includes(m)) throw new BadRequestException(`mode must be one of ${LED_MODES.join(', ')}`);
     return this.deviceService.sendCommand(id, 'SET_MODE', user?.username, { mode: m });
+  }
+
+  /**
+   * Save the SENSOR LED mode benchmarks ({"temperature": 25.5, "humidity": 60}; null clears, missing keeps)
+   * and send them to the device ({"command":"SET_BENCHMARKS",…}). Saved even when the device is offline:
+   * it is sent again when its heartbeat reports different values.
+   */
+  @Put(':id/benchmarks')
+  @HttpCode(200)
+  benchmarks(@Param('id') id: string, @Body() dto: BenchmarksDto, @CurrentUser() user: AuthUser) {
+    return this.deviceService.setBenchmarks(id, dto, user?.username);
   }
 
   /**

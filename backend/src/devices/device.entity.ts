@@ -59,6 +59,13 @@ export class Device {
   @Column({ type: 'integer', nullable: true })
   rssi?: number | null;
 
+  /** SENSOR LED mode benchmarks (null = not set). Also saved on the device (NVS) and re-sent if it differs. */
+  @Column({ name: 'benchmark_temperature', type: 'double precision', nullable: true })
+  benchmarkTemperature?: number | null;
+
+  @Column({ name: 'benchmark_humidity', type: 'double precision', nullable: true })
+  benchmarkHumidity?: number | null;
+
   @Column({ name: 'last_seen_at', type: 'timestamptz', nullable: true })
   lastSeenAt?: Date | null;
 

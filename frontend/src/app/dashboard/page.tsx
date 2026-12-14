@@ -11,14 +11,15 @@ import {
   ArcGauge, Bars, CopyText, CountryGlobe, Esp32Board, LedBulb, PowerControl, ScanReadout, Sparkline, Toggle, ago, useNow,
 } from '@/components/device/parts';
 import { CombinedRealtimeChart, FullscreenButton, NeonBarGauge, RealtimeChart, useFullscreen } from '@/components/device/classic';
+import BenchmarksCard from '@/components/device/Benchmarks';
 import RestartControl from '@/components/device/RestartControl';
 import { useCurrentUser } from '@/components/dashboard/Shell';
 import IdMismatch from '@/components/setup/IdMismatch';
 import { PageHeader, Segmented } from '@/components/ui/primitives';
 import { api } from '@/lib/api';
 import {
-  LEDS, STALE_AFTER_MS, brokerSummary, comfortFromDewPoint, deviceFeed, dewPoint, heatIndex, linkFor, signalQuality, useDeviceFeed,
-  type BrokerState, type DeviceState, type LedMode, type LinkState, type LogEntry, type Sample, type Switch,
+  LEDS, SENSOR_LEDS, STALE_AFTER_MS, brokerSummary, chaseLedAt, liveStatus, comfortFromDewPoint, deviceFeed, dewPoint, heatIndex, linkFor, signalQuality, useDeviceFeed,
+  type BrokerState, type DeviceState, type LedId, type LedMode, type LinkState, type LogEntry, type Sample, type Switch,
 } from '@/lib/device-feed';
 
 /* ------------------------------------------------------------------ */
@@ -61,10 +62,92 @@ const BROKER: Record<BrokerState, { label: string; tone: Tone }> = {
   disconnected: { label: 'MQTT disconnected', tone: 'bad' },
 };
 
+/**
+ * The four LED switches. In AUTO mode the lit LED follows the device's chase clock (re-synced on every
+ * heartbeat) and re-renders exactly at each step, so the dashboard matches the board in real time.
+ */
+function LedCards({ d, controlsDisabled }: { d?: DeviceState; controlsDisabled: boolean }) {
+  const ledMode = d?.ledMode;
+  const manual = !ledMode || ledMode === 'MANUAL';
+  const chase = ledMode === 'AUTO' ? d?.chase : undefined;
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!chase) return;
+    let timer: ReturnType<typeof setTimeout>;
+    const tick = () => {
+      const t = Date.now();
+      setNow(t);
+      const intoStep = (((t - chase.startedAt) % chase.stepMs) + chase.stepMs) % chase.stepMs;
+      timer = setTimeout(tick, chase.stepMs - intoStep + 5); // just after the next step
+    };
+    tick();
+    return () => clearTimeout(timer);
+  }, [chase]);
+  const lit = chase ? chaseLedAt(chase, now) : null;
+
+  // SENSOR mode: the LEDs the device reports as blinking blink here too
+  const sensor = ledMode === 'SENSOR' ? d?.sensorLeds : undefined;
+  const blinking = sensor?.blink ?? [];
+  const [blinkTick, setBlinkTick] = useState(0);
+  const blinkOn = blinkTick % 2 === 0;
+  const blinkKey = blinking.join(',');
+  const periodMs = sensor?.periodMs ?? 500;
+  useEffect(() => {
+    if (!blinkKey) return;
+    const id = setInterval(() => setBlinkTick((n) => n + 1), periodMs);
+    return () => clearInterval(id);
+  }, [blinkKey, periodMs]);
+  const reason = (id: LedId) => {
+    for (const metric of ['temperature', 'humidity'] as const) {
+      const map = SENSOR_LEDS[metric];
+      if (map.above === id && sensor?.[metric] === 'ABOVE') return `${metric} above benchmark`;
+      if (map.below === id && sensor?.[metric] === 'BELOW') return `${metric} below benchmark`;
+    }
+    return null;
+  };
+
+  return (
+    <>
+      {LEDS.map((led) => {
+        const reported = d?.leds[led.id] ?? { state: 'unknown' as const, pending: false };
+        const isBlinking = !!sensor && blinking.includes(led.id);
+        const sw: Switch = lit
+          ? { state: lit === led.id ? 'on' : 'off', pending: false }
+          : sensor
+            ? { state: isBlinking && blinkOn ? 'on' : 'off', pending: false }
+            : reported;
+        const why = isBlinking ? reason(led.id) : null;
+        return (
+          <div
+            key={led.id}
+            className={clsx('flex items-center gap-4 rounded-xl border p-4 transition', sw.state === 'on' ? 'bg-white/[0.04]' : 'border-white/[0.06] bg-white/[0.015]')}
+            style={sw.state === 'on' ? { borderColor: `${led.color}55`, boxShadow: `0 0 28px -14px ${led.color}` } : undefined}
+          >
+            <LedBulb color={led.color} state={sw.state} />
+            <div className="min-w-0 flex-1">
+              <p className="font-medium text-slate-100">{led.label}</p>
+              <p className={clsx('text-xs', sw.error ? 'text-rose-300' : 'text-slate-500')}>
+                {isBlinking ? <span className="font-medium text-amber-200">Blinking</span> : (sw.error ?? (sw.pending ? 'Sending…' : sw.state === 'on' ? 'On' : sw.state === 'off' ? 'Off' : 'State unknown'))}
+                {!manual && <span className="text-slate-400"> · {why ?? (ledMode === 'AUTO' ? 'Auto mode' : 'Sensor mode')}</span>}
+              </p>
+            </div>
+            <Toggle
+              sw={sw}
+              label={`${led.label} ${sw.state === 'on' ? 'on' : 'off'}`}
+              disabled={controlsDisabled || !manual || !!d?.ledModePending}
+              onChange={(on) => d && deviceFeed.sendCommand({ device_id: d.deviceId, command: 'led', led: led.id, state: on ? 'ON' : 'OFF' })}
+            />
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
 /** Extra switches beside the LEDs; at most one is on. Both off = MANUAL (each LED follows its own switch). */
 const MODE_CARDS: { mode: Exclude<LedMode, 'MANUAL'>; label: string; icon: typeof Repeat; on: string; off: string }[] = [
   { mode: 'AUTO', label: 'Auto mode', icon: Repeat, on: 'On · LEDs light in turn', off: 'Off' },
-  { mode: 'SENSOR', label: 'Sensor mode', icon: ScanLine, on: 'On · no sensor logic yet, LEDs off', off: 'Off' },
+  { mode: 'SENSOR', label: 'Sensor mode', icon: ScanLine, on: 'On · LEDs blink against the benchmarks', off: 'Off' },
 ];
 
 function telemetryState(d: DeviceState | undefined, now: number): { label: string; tone: Tone } {
@@ -88,7 +171,15 @@ type View = 'cards' | 'classic';
 const VIEW_KEY = 'so.liveView';
 const DECIMALS = 3;
 
-interface DeviceRecord { id: string; hardwareId: string; name: string; latitude: number | null; longitude: number | null }
+interface DeviceRecord {
+  id: string;
+  hardwareId: string;
+  name: string;
+  latitude: number | null;
+  longitude: number | null;
+  benchmarkTemperature?: number | null;
+  benchmarkHumidity?: number | null;
+}
 interface ReadingRow { temperature: number | null; humidity: number | null; recordedAt: string }
 
 const round3 = (v: number | null) => (v === null ? undefined : Math.round(v * 1000) / 1000);
@@ -145,7 +236,9 @@ export default function LiveDevicePage() {
   const record = devices.data?.find((x) => x.hardwareId === id);
   // The red "live" dot is shown only while the device is online: an ONLINE/ACTIVE status, or —
   // when the firmware sends no status — telemetry received within the stale window.
-  const deviceLive = d?.status ? statusTone(d.status) === 'good' : !!d?.telemetryAt && now - d.telemetryAt <= STALE_AFTER_MS;
+  // shown status: OFFLINE as soon as the device goes silent (power cut), not only when the broker says so
+  const status = liveStatus(d, now);
+  const deviceLive = status ? statusTone(status) === 'good' : !!d?.telemetryAt && now - d.telemetryAt <= STALE_AFTER_MS;
   const hasCoords = record?.latitude != null && record?.longitude != null;
   const marker = hasCoords && deviceLive ? { lat: record!.latitude!, lon: record!.longitude! } : undefined;
 
@@ -219,7 +312,7 @@ export default function LiveDevicePage() {
           <div className="card flex flex-wrap items-center gap-x-6 gap-y-2 px-5 py-3 text-sm">
             <span className="font-mono text-base font-semibold text-white">{id ?? 'No device yet'}</span>
             {d?.sensorType && <span className="chip bg-accent-500/10 text-accent-300 ring-accent-400/30">{d.sensorType}</span>}
-            <Pill tone={statusTone(d?.status)} pulse={statusTone(d?.status) === 'good'}>{d?.status ?? 'No status yet'}</Pill>
+            <Pill tone={statusTone(status)} pulse={statusTone(status) === 'good'}>{status ?? 'No status yet'}</Pill>
             <span className="flex items-center gap-1.5 text-slate-400"><MapPin className="h-3.5 w-3.5" />{loc?.city ? [loc.city, loc.country].filter(Boolean).join(', ') : '—'}</span>
             <span className="text-slate-400">Last message <span className="text-slate-200">{ago(Math.max(d?.telemetryAt ?? 0, d?.statusAt ?? 0) || undefined, now)}</span></span>
             <span className="ml-auto flex flex-wrap items-center gap-3">
@@ -281,7 +374,7 @@ export default function LiveDevicePage() {
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="font-mono text-2xl font-semibold tracking-tight text-white">{id ?? 'No device yet'}</h2>
                 {d?.sensorType && <span className="chip bg-accent-500/10 text-accent-300 ring-accent-400/30">{d.sensorType}</span>}
-                <Pill tone={statusTone(d?.status)} pulse={statusTone(d?.status) === 'good'}>{d?.status ?? 'No status yet'}</Pill>
+                <Pill tone={statusTone(status)} pulse={statusTone(status) === 'good'}>{status ?? 'No status yet'}</Pill>
               </div>
               <p className="mt-1 flex items-center gap-1.5 text-sm text-slate-400">
                 <MapPin className="h-3.5 w-3.5" />
@@ -442,32 +535,7 @@ export default function LiveDevicePage() {
             </div>
           </div>
           <div className="grid flex-1 auto-rows-fr gap-3 p-5 sm:grid-cols-2">
-            {LEDS.map((led) => {
-              const manual = !ledMode || ledMode === 'MANUAL';
-              const sw = d?.leds[led.id] ?? { state: 'unknown' as const, pending: false };
-              return (
-                <div
-                  key={led.id}
-                  className={clsx('flex items-center gap-4 rounded-xl border p-4 transition', sw.state === 'on' ? 'bg-white/[0.04]' : 'border-white/[0.06] bg-white/[0.015]')}
-                  style={sw.state === 'on' ? { borderColor: `${led.color}55`, boxShadow: `0 0 28px -14px ${led.color}` } : undefined}
-                >
-                  <LedBulb color={led.color} state={sw.state} />
-                  <div className="min-w-0 flex-1">
-                    <p className="font-medium text-slate-100">{led.label}</p>
-                    <p className={clsx('text-xs', sw.error ? 'text-rose-300' : 'text-slate-500')}>
-                      {sw.error ?? (sw.pending ? 'Sending…' : sw.state === 'on' ? 'On' : sw.state === 'off' ? 'Off' : 'State unknown')}
-                      {!manual && <span className="text-slate-400"> · {ledMode === 'AUTO' ? 'Auto mode' : 'Sensor mode'}</span>}
-                    </p>
-                  </div>
-                  <Toggle
-                    sw={sw}
-                    label={`${led.label} ${sw.state === 'on' ? 'on' : 'off'}`}
-                    disabled={controlsDisabled || !manual || !!d?.ledModePending}
-                    onChange={(on) => d && deviceFeed.sendCommand({ device_id: d.deviceId, command: 'led', led: led.id, state: on ? 'ON' : 'OFF' })}
-                  />
-                </div>
-              );
-            })}
+            <LedCards d={d} controlsDisabled={controlsDisabled} />
             {MODE_CARDS.map((m) => {
               const active = (d?.ledModePending ?? ledMode) === m.mode;
               const sw: Switch = { state: ledMode ? (active ? 'on' : 'off') : 'unknown', pending: !!d?.ledModePending };
@@ -504,7 +572,7 @@ export default function LiveDevicePage() {
           </div>
           <ul className="divide-y divide-white/[0.05]">
             {[
-              { icon: Cpu, label: 'Device status', v: d?.status ?? 'No status yet', tone: statusTone(d?.status) },
+              { icon: Cpu, label: 'Device status', v: status ?? 'No status yet', tone: statusTone(status) },
               { icon: Power, label: 'ESP32 mode', v: mode.replace(' mode', ''), tone: (d?.power.state === 'on' ? 'good' : d?.power.state === 'off' ? 'warn' : 'muted') as Tone },
               { icon: Wifi, label: 'Wi-Fi', v: t?.wifi_connected === undefined ? 'Unknown' : t.wifi_connected ? 'Connected' : 'Disconnected', tone: (t?.wifi_connected === undefined ? 'muted' : t.wifi_connected ? 'good' : 'bad') as Tone },
               { icon: Server, label: 'MQTT broker', v: linkView.label, tone: linkView.tone, title: link?.error ?? undefined },
@@ -523,6 +591,13 @@ export default function LiveDevicePage() {
 
       </>
       )}
+
+      {/* ---------------- Sensor benchmarks (both views) ---------------- */}
+      <BenchmarksCard
+        hardwareId={id}
+        device={d}
+        saved={{ temperature: record?.benchmarkTemperature ?? null, humidity: record?.benchmarkHumidity ?? null }}
+      />
 
       {/* ---------------- Message stream ---------------- */}
       <MessageStream entries={feed.log} now={now} />

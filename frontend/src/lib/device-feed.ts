@@ -61,6 +61,49 @@ export type LedId = (typeof LEDS)[number]['id'];
 export const LED_MODES = ['MANUAL', 'AUTO', 'SENSOR'] as const;
 export type LedMode = (typeof LED_MODES)[number];
 
+/**
+ * SENSOR mode: which LED blinks when a reading is above / below its benchmark (firmware SENSOR_LED_*).
+ * Ids are firmware channels: channel "white" is the physical blue LED and "blue" the physical white
+ * one (see LEDS), so humidity above blinks the LED labelled Blue and below the one labelled White.
+ */
+export const SENSOR_LEDS: Record<'temperature' | 'humidity', { above: LedId; below: LedId }> = {
+  temperature: { above: 'red', below: 'green' },
+  humidity: { above: 'white', below: 'blue' },
+};
+
+export interface Benchmarks {
+  temperature: number | null;
+  humidity: number | null;
+}
+
+/** ABOVE / BELOW / EQUAL the benchmark, UNSET (no benchmark) or NO_DATA (no recent reading). */
+export type BenchCompare = 'ABOVE' | 'BELOW' | 'EQUAL' | 'UNSET' | 'NO_DATA';
+
+/** SENSOR mode as the device reports it. */
+export interface SensorLeds {
+  blink: LedId[];
+  periodMs: number;
+  temperature: BenchCompare;
+  humidity: BenchCompare;
+}
+
+/** The firmware's AUTO-mode chase order ("chase.index" 0..3). */
+export const CHASE_ORDER: readonly LedId[] = ['red', 'green', 'blue', 'white'];
+
+/** Where the AUTO-mode chase was at a known moment (from the heartbeat), so it can be followed between heartbeats. */
+export interface ChaseClock {
+  index: number;
+  stepMs: number;
+  /** Local time (ms) when LED `index` lit. */
+  startedAt: number;
+}
+
+/** The LED lit at `now`, extrapolated from the last report. */
+export function chaseLedAt(c: ChaseClock, now: number): LedId {
+  const steps = Math.max(0, Math.floor((now - c.startedAt) / c.stepMs));
+  return CHASE_ORDER[(c.index + steps) % CHASE_ORDER.length];
+}
+
 /** `explicit`: the state was confirmed by a command, an ack or an ON/OFF status (not inferred from activity). */
 export type Switch = { state: 'on' | 'off' | 'unknown'; pending: boolean; error?: string; explicit?: boolean };
 
@@ -107,11 +150,19 @@ export interface DeviceState {
   leds: Record<LedId, Switch>;
   /** When the device last confirmed a RESTART command (it reboots right after). */
   restartAckAt?: number;
+  /** Measured interval between the device's status messages (heartbeats), smoothed. */
+  heartbeatMs?: number;
   /** LED mode as last reported by the device (undefined until the first heartbeat). */
   ledMode?: LedMode;
   /** Mode change in flight / its error. */
   ledModePending?: LedMode;
   ledModeError?: string;
+  /** AUTO mode: the chase position last reported (undefined in other modes or on older firmware). */
+  chase?: ChaseClock;
+  /** Benchmarks the device is using (from its heartbeat / acks). */
+  benchmarks?: Benchmarks;
+  /** SENSOR mode: LEDs blinking now and why (undefined in other modes or on older firmware). */
+  sensorLeds?: SensorLeds;
   /** The sensor is failing (from SENSOR_ERROR / SENSOR_POWER_CYCLED); cleared by SENSOR_RECOVERED or a reading. */
   sensorFault?: SensorFault;
 }
@@ -148,6 +199,32 @@ export interface FeedState {
   devices: Record<string, DeviceState>;
   order: string[];
   log: LogEntry[];
+}
+
+/**
+ * A device that loses power cannot say so: the broker only publishes its OFFLINE will after the MQTT
+ * keepalive runs out (several seconds or more). So the dashboard also treats silence as offline: no
+ * message for ~1.5 heartbeats (at least OFFLINE_MIN_MS) ⇒ OFFLINE. The heartbeat rate is measured, so a
+ * device with a slower heartbeat doesn't flicker.
+ */
+export const OFFLINE_MIN_MS = 2000;
+const DEFAULT_HEARTBEAT_MS = 3000;
+
+export function offlineAfterMs(d: DeviceState) {
+  return Math.max(OFFLINE_MIN_MS, (d.heartbeatMs ?? DEFAULT_HEARTBEAT_MS) * 1.5 + 500);
+}
+
+/** The device's status as shown: its last reported status, or OFFLINE once it has gone silent. */
+export function liveStatus(d: DeviceState | undefined, now: number): string | undefined {
+  if (!d?.status) return d?.status;
+  const heard = Math.max(d.telemetryAt ?? 0, d.statusAt ?? 0);
+  return heard && now - heard > offlineAfterMs(d) ? 'OFFLINE' : d.status;
+}
+
+function heartbeatEstimate(d: DeviceState, now: number) {
+  const gap = d.statusAt ? now - d.statusAt : 0;
+  if (gap < 300 || gap > 30_000) return d.heartbeatMs; // duplicates / reconnects aren't the heartbeat rate
+  return d.heartbeatMs ? Math.round(d.heartbeatMs * 0.7 + gap * 0.3) : gap;
 }
 
 /** No data for this long ⇒ telemetry is considered stale. */
@@ -190,7 +267,7 @@ function upsert(deviceId: string, patch: (d: DeviceState) => DeviceState) {
 }
 
 /** Apply the "mode" + "leds" the firmware reports (heartbeat, LED / SET_MODE acks). Switches with a command in flight are left alone. */
-function withLedReport(d: DeviceState, p: Record<string, unknown>, error?: string): DeviceState {
+function withLedReport(d: DeviceState, p: Record<string, unknown>, at: number, error?: string): DeviceState {
   const mode = typeof p.mode === 'string' && (LED_MODES as readonly string[]).includes(p.mode.toUpperCase()) ? (p.mode.toUpperCase() as LedMode) : undefined;
   const reported = p.leds && typeof p.leds === 'object' ? (p.leds as Record<string, unknown>) : undefined;
   if (!mode && !reported) return d;
@@ -201,7 +278,27 @@ function withLedReport(d: DeviceState, p: Record<string, unknown>, error?: strin
       if (typeof v === 'boolean' && !leds[id].pending) leds[id] = { state: v ? 'on' : 'off', pending: false, explicit: true, ...(error ? { error } : {}) };
     }
   }
-  return { ...d, leds, ...(mode && !d.ledModePending ? { ledMode: mode } : {}) };
+  const c = p.chase && typeof p.chase === 'object' ? (p.chase as Record<string, unknown>) : undefined;
+  const chase: ChaseClock | undefined =
+    mode === 'AUTO' && c && isNum(c.index) && isNum(c.step_ms) && c.step_ms > 0 && isNum(c.elapsed_ms)
+      ? { index: c.index, stepMs: c.step_ms, startedAt: at - c.elapsed_ms }
+      : undefined;
+  const b = p.benchmarks && typeof p.benchmarks === 'object' ? (p.benchmarks as Record<string, unknown>) : undefined;
+  const benchmarks: Benchmarks | undefined = b
+    ? { temperature: isNum(b.temperature) ? Math.round(b.temperature * 10) / 10 : null, humidity: isNum(b.humidity) ? Math.round(b.humidity * 10) / 10 : null } // firmware floats, e.g. 22.600000381
+    : d.benchmarks;
+  const sr = p.sensor && typeof p.sensor === 'object' ? (p.sensor as Record<string, unknown>) : undefined;
+  const cmp = (v: unknown): BenchCompare => (v === 'ABOVE' || v === 'BELOW' || v === 'EQUAL' || v === 'UNSET' ? v : 'NO_DATA');
+  const sensorLeds: SensorLeds | undefined =
+    mode === 'SENSOR' && sr
+      ? {
+          blink: Array.isArray(sr.blink) ? (sr.blink.filter((x) => LEDS.some((l) => l.id === x)) as LedId[]) : [],
+          periodMs: isNum(sr.period_ms) && sr.period_ms > 0 ? sr.period_ms : 500,
+          temperature: cmp(sr.temperature),
+          humidity: cmp(sr.humidity),
+        }
+      : undefined;
+  return { ...d, leds, benchmarks, ...(mode && !d.ledModePending ? { ledMode: mode, chase, sensorLeds } : {}) };
 }
 
 /** Feed one decoded MQTT message into the store. */
@@ -229,9 +326,9 @@ function ingest(topic: string, payload: unknown, receivedAt: number = Date.now()
       ...S(),
       ...(!echo && power && !failed ? upsert(deviceId, (d) => ({ ...d, power: { state: power, pending: false, explicit: true } })) : {}),
       ...(!echo && cmd === 'RESTART' && !failed ? upsert(deviceId, (d) => ({ ...d, status: 'RESTARTING', statusAt: now, restartAckAt: now })) : {}),
-      ...(!echo && (cmd === 'LED' || cmd === 'SET_MODE')
+      ...(!echo && (cmd === 'LED' || cmd === 'SET_MODE' || cmd === 'SET_BENCHMARKS')
         ? upsert(deviceId, (d) => {
-            const next = withLedReport(d, p);
+            const next = withLedReport(d, p, now);
             if (!failed) return { ...next, ledModeError: undefined };
             const error = typeof p.error === 'string' ? p.error : 'Rejected by the device';
             return cmd === 'SET_MODE' ? { ...next, ledModeError: error } : next;
@@ -251,7 +348,8 @@ function ingest(topic: string, payload: unknown, receivedAt: number = Date.now()
         ...d,
         status: upper,
         statusAt: now,
-        ...withLedReport(d, p),
+        heartbeatMs: heartbeatEstimate(d, now),
+        ...withLedReport(d, p, now),
         lastMessageId: isNum(s.message_id) ? s.message_id : d.lastMessageId,
         deviceTimestamp: isNum(s.timestamp) ? s.timestamp : d.deviceTimestamp,
         power:
@@ -344,7 +442,7 @@ async function sendCommand(command: DeviceCommand) {
       await transport.publish(id, command);
       // the firmware turns every LED off on a mode change; AUTO then lights them in turn (next heartbeat shows it)
       const off: Switch = { state: 'off', pending: false, explicit: true };
-      emit({ ...S(), ...upsert(id, (d) => ({ ...d, ledMode: mode, ledModePending: undefined, leds: { red: off, green: off, blue: off, white: off } })) });
+      emit({ ...S(), ...upsert(id, (d) => ({ ...d, ledMode: mode, ledModePending: undefined, chase: undefined, sensorLeds: undefined, leds: { red: off, green: off, blue: off, white: off } })) });
     } catch (e) {
       emit({ ...S(), ...upsert(id, (d) => ({ ...d, ledModePending: undefined, ledModeError: (e as Error).message })) });
     }

@@ -25,6 +25,7 @@ export PGHOST="$(env_val DB_HOST)" PGPORT="$(env_val DB_PORT)" PGUSER="$(env_val
        PGDATABASE="$(env_val DB_NAME)" PGPASSWORD="$(env_val DB_PASSWORD)"
 
 OUT="$DEST/${PGDATABASE}_$(date +%Y-%m-%d_%H%M)"
+[ -e "$OUT" ] && OUT="${OUT}$(date +%S)"   # two runs in one minute must not nest
 TMP="$OUT.partial"
 rm -rf "$TMP"
 mkdir -p "$TMP/csv"

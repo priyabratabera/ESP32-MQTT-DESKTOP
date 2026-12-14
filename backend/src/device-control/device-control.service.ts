@@ -31,8 +31,16 @@ export class DeviceControlService implements OnModuleInit, OnModuleDestroy {
   private seq = Date.now() % 1_000_000;
   /** EXEC requests waiting for the device's reply, keyed by "<hardwareId>:<message_id>". */
   private readonly waiting = new Map<string, (r: ExecReply) => void>();
+  /** Benchmarks saved for each device (hardware id), refreshed from the DB at most once a minute. */
+  private readonly benchCache = new Map<string, { temperature: number | null; humidity: number | null; loadedAt: number }>();
+  /** Last time benchmarks were re-sent to a device that reported different ones. */
+  private readonly benchResentAt = new Map<string, number>();
+
   private readonly onMessage = (m: LiveMessage) => {
     const p = m.payload as Record<string, unknown> | null;
+    if (m.valid && p && typeof p === 'object' && typeof p.device_id === 'string' && p.benchmarks && typeof p.benchmarks === 'object' && typeof p.status === 'string') {
+      void this.resyncBenchmarks(p.device_id, p.benchmarks as Record<string, unknown>);
+    }
     if (!m.valid || !p || typeof p !== 'object' || p.command !== 'EXEC' || p.source === 'dashboard') return;
     const done = this.waiting.get(`${p.device_id}:${p.message_id}`);
     if (!done) return;
@@ -87,6 +95,59 @@ export class DeviceControlService implements OnModuleInit, OnModuleDestroy {
       );
     }
     return { deviceId: device.id, hardwareId: device.hardwareId, messageId, topic, roundTripMs: Date.now() - started, ...r };
+  }
+
+  /** Save benchmarks for a device and send them to it ({"command":"SET_BENCHMARKS",…}). */
+  async setBenchmarks(id: string, values: { temperature?: number | null; humidity?: number | null }, requestedBy?: string) {
+    const device = await this.resolve(id);
+    if (values.temperature !== undefined) device.benchmarkTemperature = values.temperature;
+    if (values.humidity !== undefined) device.benchmarkHumidity = values.humidity;
+    await this.devices.update(device.id, { benchmarkTemperature: device.benchmarkTemperature ?? null, benchmarkHumidity: device.benchmarkHumidity ?? null });
+    const saved = { temperature: device.benchmarkTemperature ?? null, humidity: device.benchmarkHumidity ?? null };
+    this.benchCache.set(device.hardwareId, { ...saved, loadedAt: Date.now() });
+    this.log.log(`${requestedBy ?? 'unknown'} saved benchmarks for ${device.hardwareId}: ${JSON.stringify(saved)}`);
+    try {
+      const sent = await this.sendBenchmarks(device.hardwareId, saved);
+      return { saved, sentToDevice: true, messageId: sent.messageId, topic: sent.topic };
+    } catch (e) {
+      // saved anyway: the device gets them when it is back (see resyncBenchmarks)
+      return { saved, sentToDevice: false, error: (e as Error).message };
+    }
+  }
+
+  private async sendBenchmarks(hardwareId: string, v: { temperature: number | null; humidity: number | null }) {
+    const messageId = ++this.seq;
+    const { topic } = await this.mqtt.publish(hardwareId, {
+      command: 'SET_BENCHMARKS',
+      temperature: v.temperature,
+      humidity: v.humidity,
+      message_id: messageId,
+      timestamp: Math.floor(Date.now() / 1000),
+      source: 'dashboard',
+    });
+    return { messageId, topic };
+  }
+
+  /** The device reports its benchmarks in every heartbeat; if they differ from the saved ones (it was offline, reflashed…), send them again (at most once a minute). */
+  private async resyncBenchmarks(hardwareId: string, reported: Record<string, unknown>) {
+    try {
+      let saved = this.benchCache.get(hardwareId);
+      if (!saved || Date.now() - saved.loadedAt > 60_000) {
+        const d = await this.devices.findOne({ where: { hardwareId } });
+        if (!d) return;
+        saved = { temperature: d.benchmarkTemperature ?? null, humidity: d.benchmarkHumidity ?? null, loadedAt: Date.now() };
+        this.benchCache.set(hardwareId, saved);
+      }
+      if (saved.temperature === null && saved.humidity === null) return; // nothing saved: the device's own values stand
+      const same = (a: unknown, b: number | null) => (b === null ? a === null : typeof a === 'number' && Math.abs(a - b) < 0.05);
+      if (same(reported.temperature, saved.temperature) && same(reported.humidity, saved.humidity)) return;
+      if (Date.now() - (this.benchResentAt.get(hardwareId) ?? 0) < 60_000) return;
+      this.benchResentAt.set(hardwareId, Date.now());
+      await this.sendBenchmarks(hardwareId, saved);
+      this.log.log(`${hardwareId} reported other benchmarks ${JSON.stringify(reported)}; re-sent ${JSON.stringify({ temperature: saved.temperature, humidity: saved.humidity })}`);
+    } catch (e) {
+      this.log.warn(`Benchmark re-sync for ${hardwareId} failed: ${(e as Error).message}`);
+    }
   }
 
   private async resolve(id: string) {
